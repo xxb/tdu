@@ -109,6 +109,11 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 | `?` | Open help overlay |
 | `q` / `Ctrl-c` | Close modal or quit |
 
+## macOS Notes
+
+- **Cloud-only / dataless files**: `tdu` disables kernel file materialization during scans and skips recursing into cloud-evicted (`SF_DATALESS`) folders, marking them with a `C` flag instead of triggering iCloud Drive or FileProvider downloads.
+- **Home directory & remote SSH scans**: Scanning protected folders under `~/` (such as `Library/Containers`, `Desktop`, `Documents`, or `Downloads`) from a terminal or remote SSH session without **Full Disk Access** can trigger macOS permission prompts that block directory reads. Grant **Full Disk Access** to your terminal app (or `sshd-keygen-wrapper` for remote sessions) in **System Settings → Privacy & Security**, or skip protected paths with `--exclude`.
+
 ## Notes on Trash & Disk Space
 
 - Moving files to Trash preserves your ability to restore them from the system Trash / Recycle Bin.

@@ -1,13 +1,16 @@
 use crate::app::{App, AppScreen, Modal, VisibleRow};
 use crate::delete::DeleteMode;
+use crate::scanner::ScanProgress;
 use crate::tree::{format_count, format_size, NodeKind};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+use std::time::Duration;
 
 const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+const STALL_THRESHOLD: Duration = Duration::from_secs(3);
 
 /// Renders the entire application frame.
 pub fn render(frame: &mut Frame<'_>, app: &App) {
@@ -18,16 +21,11 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             started_at,
             ..
         } => {
-            let (files, dirs, bytes, errors, path) = progress.snapshot();
             render_scanning(
                 frame,
                 area,
                 app,
-                files,
-                dirs,
-                bytes,
-                errors,
-                &path,
+                progress,
                 started_at.elapsed().as_secs_f64(),
             );
         }
@@ -40,32 +38,58 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn stall_tip_text() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "  Tip: check desktop permission prompts (or grant Full Disk Access), or press q and use --exclude."
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "  Tip: an unresponsive mount or protected folder may be blocking. Press q to cancel or use --exclude."
+    }
+}
+
 fn render_scanning(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &App,
-    files: u64,
-    dirs: u64,
-    bytes: u64,
-    errors: u64,
-    current_path: &str,
+    progress: &ScanProgress,
     elapsed_secs: f64,
 ) {
+    let (files, dirs, bytes, errors, current_path) = progress.snapshot();
+    let idle = progress.idle_duration();
+    let stalled = progress.stalled_dirs(STALL_THRESHOLD);
+    let is_stalled = idle >= STALL_THRESHOLD || !stalled.is_empty();
+
     let spinner = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-    let box_area = centered_rect(72, 46, area);
+    let box_height = if is_stalled { 64 } else { 46 };
+    let box_area = centered_rect(76, box_height, area);
     frame.render_widget(Clear, box_area);
 
     let display_path = if current_path.is_empty() {
         app.root_path.to_string_lossy().into_owned()
     } else {
-        current_path.to_string()
+        current_path
     };
     let max_path = box_area.width.saturating_sub(14) as usize;
     let truncated_path = left_truncate(&display_path, max_path.max(12));
 
-    let lines = vec![
-        Line::from(""),
+    let header_line = if is_stalled {
+        Line::from(vec![
+            Span::styled(
+                " ⚠ ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("Scan stalled (no progress for {}s)", idle.as_secs()),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
         Line::from(vec![
             Span::styled(
                 format!(" {spinner} "),
@@ -77,7 +101,12 @@ fn render_scanning(
                 "Scanning filesystem...",
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-        ]),
+        ])
+    };
+
+    let mut lines = vec![
+        Line::from(""),
+        header_line,
         Line::from(""),
         Line::from(vec![
             Span::styled("  Target: ", Style::default().fg(Color::DarkGray)),
@@ -120,19 +149,46 @@ fn render_scanning(
             Span::styled("  Path:   ", Style::default().fg(Color::DarkGray)),
             Span::raw(truncated_path),
         ]),
+    ];
+
+    if is_stalled {
+        lines.push(Line::from(""));
+        for (blocked_path, age) in stalled.iter().take(3) {
+            let label = format!("  Blocked ({}s): ", age.as_secs());
+            let budget = (box_area.width as usize)
+                .saturating_sub(label.len() + 3)
+                .max(12);
+            lines.push(Line::from(vec![
+                Span::styled(label, Style::default().fg(Color::Yellow)),
+                Span::raw(left_truncate(blocked_path, budget)),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            stall_tip_text(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+
+    lines.extend([
         Line::from(""),
         Line::from(Span::styled(
             "  Press q or Esc to cancel",
             Style::default().fg(Color::DarkGray),
         )),
-    ];
+    ]);
+
+    let border_color = if is_stalled {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
 
     let widget = Paragraph::new(lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .title(" tdu — Turbo Disk Usage ")
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(border_color)),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(widget, box_area);
@@ -313,6 +369,8 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
                 } else if child.flags.partial_error {
                     Style::default().fg(Color::Yellow)
+                } else if child.flags.dataless {
+                    Style::default().fg(Color::Blue)
                 } else if child.flags.hardlink_dedup {
                     Style::default().fg(Color::Magenta)
                 } else {
@@ -614,15 +672,30 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
             ..
         } => {
             let (files, dirs, bytes, _, _) = progress.snapshot();
-            let box_area = centered_rect(58, 30, area);
+            let idle = progress.idle_duration();
+            let stalled = progress.stalled_dirs(STALL_THRESHOLD);
+            let is_stalled = idle >= STALL_THRESHOLD || !stalled.is_empty();
+
+            let box_height = if is_stalled { 50 } else { 30 };
+            let box_area = centered_rect(72, box_height, area);
             frame.render_widget(Clear, box_area);
             let spinner = SPINNER[(app.tick_count as usize) % SPINNER.len()];
-            let lines = vec![
-                Line::from(""),
+            let title_line = if is_stalled {
+                Line::from(Span::styled(
+                    format!(" ⚠ Rescan stalled (no progress for {}s)...", idle.as_secs()),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
                 Line::from(format!(
                     " {spinner} Rescanning current directory ({:.1}s)...",
                     started_at.elapsed().as_secs_f64()
-                )),
+                ))
+            };
+            let mut lines = vec![
+                Line::from(""),
+                title_line,
                 Line::from(""),
                 Line::from(format!(
                     "   Files: {}   Dirs: {}   Size: {}",
@@ -630,18 +703,42 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                     format_count(dirs),
                     format_size(bytes, app.unit_mode)
                 )),
+            ];
+            if is_stalled {
+                lines.push(Line::from(""));
+                for (blocked_path, age) in stalled.iter().take(2) {
+                    let label = format!("   Blocked ({}s): ", age.as_secs());
+                    let budget = (box_area.width as usize)
+                        .saturating_sub(label.len() + 3)
+                        .max(12);
+                    lines.push(Line::from(vec![
+                        Span::styled(label, Style::default().fg(Color::Yellow)),
+                        Span::raw(left_truncate(blocked_path, budget)),
+                    ]));
+                }
+                lines.push(Line::from(Span::styled(
+                    stall_tip_text(),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            lines.extend([
                 Line::from(""),
                 Line::from(Span::styled(
                     "   Press Esc to cancel",
                     Style::default().fg(Color::DarkGray),
                 )),
-            ];
+            ]);
+            let border_color = if is_stalled {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            };
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .title(" Rescanning ")
-                        .border_style(Style::default().fg(Color::Cyan)),
+                        .border_style(Style::default().fg(border_color)),
                 )
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, box_area);
@@ -741,7 +838,7 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 Line::from("   q / Ctrl-C        Quit"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " Flags:  ! unreadable   . child error   H deduplicated hardlink",
+                    " Flags:  ! unreadable   . child error   C cloud/dataless   H hardlink",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];

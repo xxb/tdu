@@ -6,7 +6,6 @@ description = "A blazing-fast, Trash-first interactive disk usage analyzer"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/xxb/tdu"
-homepage = "https://github.com/xxb/tdu"
 keywords = ["disk-usage", "ncdu", "tui", "trash", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 
@@ -17,6 +16,9 @@ globset = "0.4"
 ratatui = "0.29"
 rayon = "1"
 trash = "5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

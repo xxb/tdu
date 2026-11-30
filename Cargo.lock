@@ -768,6 +768,7 @@ dependencies = [
  "clap",
  "crossterm",
  "globset",
+ "libc",
  "ratatui",
  "rayon",
  "trash",

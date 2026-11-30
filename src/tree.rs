@@ -17,6 +17,7 @@ pub enum NodeKind {
 pub struct NodeFlags {
     pub read_error: bool,
     pub partial_error: bool,
+    pub dataless: bool,
     pub hardlink_dedup: bool,
 }
 
@@ -27,6 +28,8 @@ impl NodeFlags {
             "!"
         } else if self.partial_error {
             "."
+        } else if self.dataless {
+            "C"
         } else if self.hardlink_dedup {
             "H"
         } else {
@@ -497,5 +500,45 @@ mod tests {
 
         root.sort_children(SortOrder::ItemsDesc, SizeMode::Disk);
         assert_eq!(root.children[0].display_name(), "gamma");
+    }
+
+    #[test]
+    fn node_flags_badge_prioritizes_indicators() {
+        assert_eq!(NodeFlags::default().badge(), " ");
+        assert_eq!(
+            NodeFlags {
+                hardlink_dedup: true,
+                ..NodeFlags::default()
+            }
+            .badge(),
+            "H"
+        );
+        assert_eq!(
+            NodeFlags {
+                dataless: true,
+                hardlink_dedup: true,
+                ..NodeFlags::default()
+            }
+            .badge(),
+            "C"
+        );
+        assert_eq!(
+            NodeFlags {
+                partial_error: true,
+                dataless: true,
+                ..NodeFlags::default()
+            }
+            .badge(),
+            "."
+        );
+        assert_eq!(
+            NodeFlags {
+                read_error: true,
+                partial_error: true,
+                ..NodeFlags::default()
+            }
+            .badge(),
+            "!"
+        );
     }
 }

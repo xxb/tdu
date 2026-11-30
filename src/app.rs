@@ -856,6 +856,9 @@ impl App {
         if child.flags.partial_error {
             flag_notes.push("partial read error (.)");
         }
+        if child.flags.dataless {
+            flag_notes.push("cloud-only / dataless (C)");
+        }
         if child.flags.hardlink_dedup {
             flag_notes.push("hardlink deduplicated (H)");
         }
