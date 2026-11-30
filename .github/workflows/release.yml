@@ -63,7 +63,7 @@ jobs:
             archive: zip
             musl: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
 
