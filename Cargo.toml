@@ -14,7 +14,7 @@ categories = ["command-line-utilities", "filesystem"]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 globset = "0.4"
-ratatui = "0.29"
+ratatui = "0.30"
 rayon = "1"
 trash = "5"
 
