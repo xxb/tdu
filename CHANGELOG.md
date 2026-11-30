@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/xxb/tdu/compare/v0.1.0...v0.2.0) (2026-11-30)
+
+
+### Features
+
+* prevent macOS cloud materialization hangs and add scan stall diagnostics ([#14](https://github.com/xxb/tdu/issues/14)) ([7dd1424](https://github.com/xxb/tdu/commit/7dd1424b87137d6564e0ea412e96c84387aa2906))
+
 ## 0.1.0 (2026-11-30)
 
 
