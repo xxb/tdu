@@ -1,8 +1,44 @@
 # tdu
 
+[![CI](https://github.com/xxb/tdu/actions/workflows/ci.yml/badge.svg)](https://github.com/xxb/tdu/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/xxb/tdu)](https://github.com/xxb/tdu/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Turbo Disk Usage** — a blazing-fast, Trash-first interactive disk usage analyzer written in Rust.
 
 `tdu` brings familiar `ncdu` keyboard navigation together with multi-threaded filesystem scanning and safe, reversible deletion into your system Trash by default.
+
+## Quick Install
+
+### macOS & Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/xxb/tdu/main/install.sh | sh
+```
+
+- Automatically detects your OS and CPU architecture (`macOS arm64/x86_64`, `Linux x86_64/aarch64 musl`).
+- Verifies the archive against `SHA256SUMS.txt` before installing.
+- Installs to `~/.local/bin` (or `/usr/local/bin` when run as root). Override with `TDU_INSTALL_DIR` or pin a release with `TDU_VERSION=v0.1.0`.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/xxb/tdu/main/install.ps1 | iex
+```
+
+- Verifies the release archive against `SHA256SUMS.txt` and installs to `%LOCALAPPDATA%\tdu\bin` (adding it to your User `PATH` if needed).
+
+### From Source (Cargo)
+
+```bash
+cargo install --git https://github.com/xxb/tdu
+```
+
+Or from a local checkout (Rust 1.75+):
+
+```bash
+cargo install --path .
+```
 
 ## Highlights
 
@@ -16,21 +52,6 @@
   - Stays on a single filesystem by default (and skips redundant macOS APFS `/System/Volumes/Data` firmlink double-counting when scanning `/`).
 - **Clean, adaptive TUI**: Theme-neutral colors that work on dark, light, and high-contrast terminals, live `/` filtering, multi-select (`Space`), in-place directory rescanning (`r`), and a non-interactive `-n` mode for scripts.
 - **Privacy by design**: Zero telemetry, zero network access, and no scan history persisted to disk.
-
-## Installation
-
-Build and install from source using Cargo (Rust 1.75+):
-
-```bash
-cargo install --path .
-```
-
-Or build a standalone release binary:
-
-```bash
-cargo build --release
-# Binary is at ./target/release/tdu
-```
 
 ## Usage
 
@@ -93,6 +114,10 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 - Moving files to Trash preserves your ability to restore them from the system Trash / Recycle Bin.
 - Because trashed items remain on the same volume until emptied, **available disk space is reclaimed once you empty the system Trash**.
 - On macOS, `tdu` uses `NSFileManager` for Trash operations so it works smoothly from terminal sessions without prompting for Finder automation permissions.
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow, Conventional Commit guidelines, and automated release details.
 
 ## License
 
