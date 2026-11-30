@@ -6,7 +6,6 @@ description = "A blazing-fast, Trash-first interactive disk usage analyzer"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/xxb/tdu"
-homepage = "https://github.com/xxb/tdu"
 keywords = ["disk-usage", "ncdu", "tui", "trash", "cli"]
 categories = ["command-line-utilities", "filesystem"]
 

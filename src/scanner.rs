@@ -113,7 +113,7 @@ impl ScanProgress {
                 }
             }
         }
-        stalled.sort_by(|a, b| b.1.cmp(&a.1));
+        stalled.sort_by_key(|a| std::cmp::Reverse(a.1));
         stalled
     }
 
