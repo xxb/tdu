@@ -8,13 +8,19 @@ use std::fs::{self, DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use std::os::macos::fs::MetadataExt as MacosMetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
 #[cfg(unix)]
 const SHARD_COUNT: usize = 16;
 const PARALLEL_ENTRY_THRESHOLD: usize = 64;
+const ACTIVE_DIR_SLOTS: usize = 32;
+#[cfg(target_os = "macos")]
+const SF_DATALESS: u32 = 0x4000_0000;
 
 /// Configuration for a filesystem scan.
 #[derive(Clone)]
@@ -26,6 +32,19 @@ pub struct ScanConfig {
     pub threads: Option<usize>,
 }
 
+/// Guard that clears a worker's active `read_dir` slot when dropped.
+pub struct ActiveDirGuard<'a> {
+    slot: &'a Mutex<Option<(PathBuf, Instant)>>,
+}
+
+impl Drop for ActiveDirGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Live atomic progress shared between scanner workers and the UI.
 pub struct ScanProgress {
     pub files: AtomicU64,
@@ -34,10 +53,14 @@ pub struct ScanProgress {
     pub errors: AtomicU64,
     pub cancelled: AtomicBool,
     pub current_path: Mutex<String>,
+    started_at: Instant,
+    last_activity_ms: AtomicU64,
+    active_dirs: Vec<Mutex<Option<(PathBuf, Instant)>>>,
 }
 
 impl ScanProgress {
     pub fn new() -> Self {
+        let active_dirs = (0..ACTIVE_DIR_SLOTS).map(|_| Mutex::new(None)).collect();
         Self {
             files: AtomicU64::new(0),
             dirs: AtomicU64::new(0),
@@ -45,6 +68,9 @@ impl ScanProgress {
             errors: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             current_path: Mutex::new(String::new()),
+            started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+            active_dirs,
         }
     }
 
@@ -54,6 +80,41 @@ impl ScanProgress {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn record_activity(&self) {
+        let elapsed_ms = self.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        let last = Duration::from_millis(self.last_activity_ms.load(Ordering::Relaxed));
+        self.started_at.elapsed().saturating_sub(last)
+    }
+
+    pub fn enter_read_dir(&self, path: &Path) -> ActiveDirGuard<'_> {
+        let idx = rayon::current_thread_index().unwrap_or(0) % self.active_dirs.len();
+        let slot = &self.active_dirs[idx];
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some((path.to_path_buf(), Instant::now()));
+        }
+        ActiveDirGuard { slot }
+    }
+
+    pub fn stalled_dirs(&self, min_age: Duration) -> Vec<(String, Duration)> {
+        let mut stalled = Vec::new();
+        for slot in &self.active_dirs {
+            if let Ok(guard) = slot.try_lock() {
+                if let Some((path, since)) = guard.as_ref() {
+                    let age = since.elapsed();
+                    if age >= min_age {
+                        stalled.push((path.to_string_lossy().into_owned(), age));
+                    }
+                }
+            }
+        }
+        stalled.sort_by(|a, b| b.1.cmp(&a.1));
+        stalled
     }
 
     pub fn snapshot(&self) -> (u64, u64, u64, u64, String) {
@@ -129,6 +190,11 @@ enum EntryResult {
 
 /// Scans `config.root` in parallel and returns the root `Node` sorted by disk size descending.
 pub fn scan(config: &ScanConfig, progress: Arc<ScanProgress>) -> Result<Node, String> {
+    #[cfg(target_os = "macos")]
+    disable_dataless_materialization();
+
+    progress.record_activity();
+
     let meta = fs::metadata(&config.root)
         .map_err(|err| format!("Cannot access '{}': {err}", config.root.display()))?;
 
@@ -142,13 +208,34 @@ pub fn scan(config: &ScanConfig, progress: Arc<ScanProgress>) -> Result<Node, St
         let (disk_size, apparent_size, kind) = leaf_metrics(&meta, true);
         progress.files.fetch_add(1, Ordering::Relaxed);
         progress.bytes.fetch_add(disk_size, Ordering::Relaxed);
+        progress.record_activity();
         return Ok(Node::new(
             root_name,
             disk_size,
             apparent_size,
             0,
             kind,
-            NodeFlags::default(),
+            NodeFlags {
+                dataless: is_dataless(&meta),
+                ..NodeFlags::default()
+            },
+            Vec::new(),
+        ));
+    }
+
+    if is_dataless(&meta) {
+        progress.dirs.fetch_add(1, Ordering::Relaxed);
+        progress.record_activity();
+        return Ok(Node::new(
+            root_name,
+            0,
+            meta.len(),
+            0,
+            NodeKind::Dir,
+            NodeFlags {
+                dataless: true,
+                ..NodeFlags::default()
+            },
             Vec::new(),
         ));
     }
@@ -212,14 +299,21 @@ fn scan_dir(ctx: &ScanContext<'_>, dir_path: &Path, rel_dir: &Path, dir_name: Os
     }
 
     let dir_count = ctx.progress.dirs.fetch_add(1, Ordering::Relaxed);
+    ctx.progress.record_activity();
     if dir_count & 0xFF == 0 {
         if let Ok(mut guard) = ctx.progress.current_path.lock() {
             *guard = dir_path.to_string_lossy().into_owned();
         }
     }
 
-    let entries = match fs::read_dir(dir_path) {
-        Ok(read_dir) => read_dir.collect::<Vec<_>>(),
+    let read_result = {
+        let _active_guard = ctx.progress.enter_read_dir(dir_path);
+        fs::read_dir(dir_path).map(|read_dir| read_dir.collect::<Vec<_>>())
+    };
+    ctx.progress.record_activity();
+
+    let entries = match read_result {
+        Ok(collected) => collected,
         Err(_) => {
             ctx.progress.errors.fetch_add(1, Ordering::Relaxed);
             return Node::new(
@@ -290,6 +384,22 @@ fn scan_dir(ctx: &ScanContext<'_>, dir_path: &Path, rel_dir: &Path, dir_name: Os
 
         let file_type = meta.file_type();
         if file_type.is_dir() {
+            if is_dataless(&meta) {
+                ctx.progress.dirs.fetch_add(1, Ordering::Relaxed);
+                ctx.progress.record_activity();
+                return EntryResult::Node(Node::new(
+                    file_name,
+                    0,
+                    meta.len(),
+                    0,
+                    NodeKind::Dir,
+                    NodeFlags {
+                        dataless: true,
+                        ..NodeFlags::default()
+                    },
+                    Vec::new(),
+                ));
+            }
             #[cfg(unix)]
             {
                 let dev = meta.dev();
@@ -318,7 +428,10 @@ fn scan_dir(ctx: &ScanContext<'_>, dir_path: &Path, rel_dir: &Path, dir_name: Os
         #[cfg_attr(not(unix), allow(unused_mut))]
         let (mut disk_size, mut apparent_size, kind) = leaf_metrics(&meta, false);
         #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut flags = NodeFlags::default();
+        let mut flags = NodeFlags {
+            dataless: is_dataless(&meta),
+            ..NodeFlags::default()
+        };
 
         #[cfg(unix)]
         if meta.nlink() > 1 && !ctx.seen_hardlinks.insert(meta.dev(), meta.ino()) {
@@ -327,8 +440,11 @@ fn scan_dir(ctx: &ScanContext<'_>, dir_path: &Path, rel_dir: &Path, dir_name: Os
             flags.hardlink_dedup = true;
         }
 
-        ctx.progress.files.fetch_add(1, Ordering::Relaxed);
+        let file_idx = ctx.progress.files.fetch_add(1, Ordering::Relaxed);
         ctx.progress.bytes.fetch_add(disk_size, Ordering::Relaxed);
+        if file_idx & 0x3F == 0 {
+            ctx.progress.record_activity();
+        }
 
         EntryResult::Node(Node::new(
             file_name,
@@ -442,6 +558,40 @@ fn leaf_metrics(meta: &Metadata, follow_root: bool) -> (u64, u64, NodeKind) {
     (disk_size, apparent_size, kind)
 }
 
+#[cfg(target_os = "macos")]
+fn disable_dataless_materialization() {
+    const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: libc::c_int = 5;
+    const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+    const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: libc::c_int = 1;
+
+    extern "C" {
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    // Prevent directory traversal from triggering cloud file downloads (TN3150).
+    unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_PROCESS,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_dataless(meta: &Metadata) -> bool {
+    (meta.st_flags() & SF_DATALESS) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_dataless(_meta: &Metadata) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +700,25 @@ mod tests {
             .children
             .iter()
             .any(|c| c.display_name() == "link_to_real" && c.kind == NodeKind::Symlink));
+    }
+
+    #[test]
+    fn progress_tracks_active_read_dir_and_activity_idle_time() {
+        let progress = ScanProgress::new();
+        assert!(progress.stalled_dirs(Duration::ZERO).is_empty());
+
+        {
+            let _guard = progress.enter_read_dir(Path::new("/tmp/sample-blocked"));
+            let active = progress.stalled_dirs(Duration::ZERO);
+            assert_eq!(active.len(), 1);
+            assert!(active[0].0.ends_with("sample-blocked"));
+        }
+
+        assert!(progress.stalled_dirs(Duration::ZERO).is_empty());
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(progress.idle_duration() >= Duration::from_millis(15));
+        progress.record_activity();
+        assert!(progress.idle_duration() < Duration::from_millis(15));
     }
 }
