@@ -319,7 +319,23 @@ pub fn classify_cleanable_cache(dir: &Node, parent: &Node) -> Option<&'static st
             Some("Rust / Cargo target")
         }
         "target" if has_any_child(parent, &["pom.xml", "build.sbt"]) => Some("JVM build target"),
-        ".gradle" => Some("Gradle cache"),
+        ".gradle"
+            if has_any_child(
+                parent,
+                &[
+                    "build.gradle",
+                    "build.gradle.kts",
+                    "settings.gradle",
+                    "settings.gradle.kts",
+                    "gradlew",
+                ],
+            ) =>
+        {
+            Some("Gradle project cache")
+        }
+        "caches" | "daemon" | "wrapper" if parent.name.as_ref() == OsStr::new(".gradle") => {
+            Some("Gradle user cache")
+        }
         "build"
             if has_any_child(
                 parent,
@@ -585,7 +601,25 @@ mod tests {
                 dir_node("venv", vec![file_node("notes.txt", 1_000)]),
             ],
         );
-        let root = dir_node("workspace", vec![rust_proj, js_proj, py_proj]);
+        let gradle_user_home = dir_node(
+            ".gradle",
+            vec![
+                file_node("gradle.properties", 256),
+                dir_node("init.d", vec![file_node("custom.gradle", 400)]),
+                dir_node("caches", vec![file_node("modules.jar", 12_000)]),
+            ],
+        );
+        let gradle_proj = dir_node(
+            "android_app",
+            vec![
+                file_node("build.gradle.kts", 300),
+                dir_node(".gradle", vec![file_node("file-hashes.bin", 6_000)]),
+            ],
+        );
+        let root = dir_node(
+            "workspace",
+            vec![rust_proj, js_proj, py_proj, gradle_user_home, gradle_proj],
+        );
 
         let caches = collect_cleanable_caches(
             &root,
@@ -598,11 +632,19 @@ mod tests {
         let paths: Vec<&str> = caches.iter().map(|e| e.rel_path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["rust_app/target/", "py_app/.venv/", "web_app/node_modules/"]
+            vec![
+                "rust_app/target/",
+                ".gradle/caches/",
+                "py_app/.venv/",
+                "android_app/.gradle/",
+                "web_app/node_modules/",
+            ]
         );
         assert_eq!(caches[0].category, Some("Rust / Cargo target"));
-        assert_eq!(caches[1].category, Some("Python virtual environment"));
-        assert_eq!(caches[2].category, Some("Node.js dependencies"));
+        assert_eq!(caches[1].category, Some("Gradle user cache"));
+        assert_eq!(caches[2].category, Some("Python virtual environment"));
+        assert_eq!(caches[3].category, Some("Gradle project cache"));
+        assert_eq!(caches[4].category, Some("Node.js dependencies"));
     }
 
     #[test]

@@ -80,26 +80,29 @@ fn run_clipboard_cmd(program: &str, args: &[&str], payload: &[u8]) -> bool {
         return false;
     };
 
-    let write_ok = if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(payload).is_ok()
-    } else {
-        false
-    };
-
-    if !write_ok {
+    let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return false;
-    }
+    };
+
+    // Write stdin on a worker thread so a stalled helper cannot block the UI thread
+    // when the payload exceeds the OS pipe buffer before the timeout loop runs.
+    let bytes = payload.to_vec();
+    let writer = thread::spawn(move || stdin.write_all(&bytes).is_ok());
 
     let deadline = Instant::now() + CLIPBOARD_CMD_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => {
+                let write_ok = writer.join().unwrap_or(false);
+                return write_ok && status.success();
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer.join();
                     return false;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -107,6 +110,7 @@ fn run_clipboard_cmd(program: &str, args: &[&str], payload: &[u8]) -> bool {
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = writer.join();
                 return false;
             }
         }
@@ -216,5 +220,20 @@ mod tests {
     fn encodes_utf16le_with_bom_for_unicode_paths() {
         let bytes = encode_utf16le_with_bom("A中");
         assert_eq!(bytes, vec![0xFF, 0xFE, b'A', 0x00, 0x2D, 0x4E]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_cmd_timeout_applies_even_when_stdin_pipe_blocks() {
+        let large_payload = vec![b'x'; 256 * 1024];
+        let start = Instant::now();
+        let ok = run_clipboard_cmd("sleep", &["5"], &large_payload);
+        let elapsed = start.elapsed();
+
+        assert!(!ok);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected timeout around 300ms, took {elapsed:?}"
+        );
     }
 }
