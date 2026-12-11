@@ -13,7 +13,7 @@ pub enum DeleteMode {
 /// A single item queued for deletion.
 #[derive(Debug, Clone)]
 pub struct DeleteTarget {
-    pub child_index: usize,
+    pub tree_path: Vec<usize>,
     pub name: OsString,
     pub path: PathBuf,
     pub disk_size: u64,
@@ -34,7 +34,7 @@ pub enum DeleteEvent {
 /// Result summary of a delete batch.
 #[derive(Debug, Clone)]
 pub struct DeleteOutcome {
-    pub succeeded_indices: Vec<usize>,
+    pub succeeded_tree_paths: Vec<Vec<usize>>,
     pub succeeded_disk_bytes: u64,
     pub succeeded_apparent_bytes: u64,
     pub failures: Vec<(String, String)>,
@@ -96,7 +96,7 @@ pub fn execute_deletes(
     tx: Sender<DeleteEvent>,
 ) {
     let total = targets.len();
-    let mut succeeded_indices = Vec::new();
+    let mut succeeded_tree_paths = Vec::new();
     let mut succeeded_disk_bytes = 0u64;
     let mut succeeded_apparent_bytes = 0u64;
     let mut failures = Vec::new();
@@ -116,7 +116,7 @@ pub fn execute_deletes(
 
         match result {
             Ok(()) => {
-                succeeded_indices.push(target.child_index);
+                succeeded_tree_paths.push(target.tree_path);
                 succeeded_disk_bytes = succeeded_disk_bytes.saturating_add(target.disk_size);
                 succeeded_apparent_bytes =
                     succeeded_apparent_bytes.saturating_add(target.apparent_size);
@@ -128,7 +128,7 @@ pub fn execute_deletes(
     }
 
     let _ = tx.send(DeleteEvent::Finished(DeleteOutcome {
-        succeeded_indices,
+        succeeded_tree_paths,
         succeeded_disk_bytes,
         succeeded_apparent_bytes,
         failures,

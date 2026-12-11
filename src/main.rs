@@ -1,6 +1,8 @@
 mod app;
 mod cli;
+mod clipboard;
 mod delete;
+mod discovery;
 mod non_interactive;
 mod scanner;
 mod tree;
