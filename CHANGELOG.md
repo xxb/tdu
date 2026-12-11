@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/xxb/tdu/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* add path copy, responsive shortcut bar, top files, and cache views ([#17](https://github.com/xxb/tdu/issues/17)) ([3dae102](https://github.com/xxb/tdu/commit/3dae102b6536c99bbb113349ae468c006dce6a73))
+
 ## [0.2.0](https://github.com/xxb/tdu/compare/v0.1.0...v0.2.0) (2026-11-30)
 
 
