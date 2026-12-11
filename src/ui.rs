@@ -1,4 +1,4 @@
-use crate::app::{App, AppScreen, Modal, VisibleRow};
+use crate::app::{App, AppScreen, BrowseView, Modal, ToastKind, VisibleRow};
 use crate::delete::DeleteMode;
 use crate::scanner::ScanProgress;
 use crate::tree::{format_count, format_size, NodeKind};
@@ -195,12 +195,13 @@ fn render_scanning(
 }
 
 fn render_browsing(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let (header_h, footer_h) = if area.height >= 8 { (3, 3) } else { (1, 1) };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2),
-            Constraint::Min(3),
-            Constraint::Length(2),
+            Constraint::Length(header_h),
+            Constraint::Min(1),
+            Constraint::Length(footer_h),
         ])
         .split(area);
 
@@ -217,15 +218,20 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let current_path = app.current_path().to_string_lossy().into_owned();
     let total_size = format_size(dir.size(app.size_mode), app.unit_mode);
     let total_items = format_count(dir.total_items());
+    let view_prefix = match app.view {
+        BrowseView::Dir => "",
+        BrowseView::TopFiles => "Top Files | ",
+        BrowseView::CleanableCaches => "Caches | ",
+    };
     let mode_tag = format!(
-        "[{} | {} | {}]",
+        "[{view_prefix}{} | {} | {}]",
         app.size_mode.label(),
         app.sort_order.label(),
         app.unit_mode.label()
     );
 
-    let reserved = mode_tag.len() + total_size.len() + total_items.len() + 24;
-    let max_path_width = (area.width as usize).saturating_sub(reserved).max(14);
+    let reserved = mode_tag.len() + 12;
+    let max_path_width = (area.width as usize).saturating_sub(reserved).max(12);
     let short_path = left_truncate(&current_path, max_path_width);
 
     let top_line = Line::from(vec![
@@ -241,17 +247,73 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         Span::styled(mode_tag, Style::default().fg(Color::DarkGray)),
     ]);
 
-    let mut summary_spans = vec![
-        Span::styled(" Total: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            total_size,
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  Items: ", Style::default().fg(Color::DarkGray)),
-        Span::raw(total_items),
-    ];
+    let mut summary_spans = match app.view {
+        BrowseView::Dir => vec![
+            Span::styled(" Total: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                total_size,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  Items: ", Style::default().fg(Color::DarkGray)),
+            Span::raw(total_items),
+        ],
+        BrowseView::TopFiles => {
+            let rows = app.visible_rows();
+            let shown_bytes: u64 = rows
+                .iter()
+                .filter_map(|r| match r {
+                    VisibleRow::Flat { flat_index, .. } => app
+                        .flat_entries
+                        .get(*flat_index)
+                        .map(|e| e.size(app.size_mode)),
+                    _ => None,
+                })
+                .sum();
+            vec![
+                Span::styled(" Top Files: ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!(
+                        "{} ({})",
+                        rows.len(),
+                        format_size(shown_bytes, app.unit_mode)
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  Scope: ", Style::default().fg(Color::DarkGray)),
+                Span::raw(total_size),
+            ]
+        }
+        BrowseView::CleanableCaches => {
+            let rows = app.visible_rows();
+            let reclaimable_bytes: u64 = rows
+                .iter()
+                .filter_map(|r| match r {
+                    VisibleRow::Flat { flat_index, .. } => app
+                        .flat_entries
+                        .get(*flat_index)
+                        .map(|e| e.size(app.size_mode)),
+                    _ => None,
+                })
+                .sum();
+            vec![
+                Span::styled(" Cleanable Caches: ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!(
+                        "{} ({})",
+                        rows.len(),
+                        format_size(reclaimable_bytes, app.unit_mode)
+                    ),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]
+        }
+    };
 
     if !app.selected.is_empty() {
         summary_spans.push(Span::styled(
@@ -284,11 +346,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let bottom_line = Line::from(summary_spans);
-    let header = Paragraph::new(vec![top_line, bottom_line]).block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
+    let header = if area.height >= 3 {
+        Paragraph::new(vec![top_line, bottom_line]).block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+    } else {
+        Paragraph::new(vec![top_line])
+    };
     frame.render_widget(header, area);
 }
 
@@ -302,7 +368,15 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
         let empty_msg = if app.filter.is_some() {
             "No entries match the current filter. Press Esc to clear."
         } else {
-            "(empty directory)"
+            match app.view {
+                BrowseView::Dir => "(empty directory)",
+                BrowseView::TopFiles => {
+                    "(no files found under this directory — press Esc to return)"
+                }
+                BrowseView::CleanableCaches => {
+                    "(no cleanable build or dependency caches found — press Esc to return)"
+                }
+            }
         };
         let empty = Paragraph::new(Line::from(Span::styled(
             empty_msg,
@@ -314,12 +388,25 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
 
     let dir_size = dir.size(app.size_mode);
-    let max_child_size = dir
-        .children
-        .iter()
-        .map(|c| c.size(app.size_mode))
-        .max()
-        .unwrap_or(0);
+    let max_entry_size = match app.view {
+        BrowseView::Dir => dir
+            .children
+            .iter()
+            .map(|c| c.size(app.size_mode))
+            .max()
+            .unwrap_or(0),
+        BrowseView::TopFiles | BrowseView::CleanableCaches => rows
+            .iter()
+            .filter_map(|r| match r {
+                VisibleRow::Flat { flat_index, .. } => app
+                    .flat_entries
+                    .get(*flat_index)
+                    .map(|e| e.size(app.size_mode)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0),
+    };
 
     let width = area.width as usize;
     let bar_width: usize = if width >= 95 {
@@ -354,102 +441,64 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
             } => {
                 let child = &dir.children[*child_index];
                 let child_size = child.size(app.size_mode);
-                let size_str = format_size(child_size, app.unit_mode);
-                let mark = if *marked { "*" } else { " " };
-                let mark_style = if *marked {
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::DarkGray)
-                };
-
-                let flag = child.flags.badge();
-                let flag_style = if child.flags.read_error {
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                } else if child.flags.partial_error {
-                    Style::default().fg(Color::Yellow)
-                } else if child.flags.dataless {
-                    Style::default().fg(Color::Blue)
-                } else if child.flags.hardlink_dedup {
-                    Style::default().fg(Color::Magenta)
-                } else {
-                    Style::default()
-                };
-
-                let mut spans = vec![
-                    Span::styled(format!("{mark} "), mark_style),
-                    Span::styled(
-                        format!("{size_str:>9} "),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                ];
-
-                if bar_width > 0 {
-                    let ratio = if max_child_size == 0 {
-                        0.0
-                    } else {
-                        (child_size as f64 / max_child_size as f64).clamp(0.0, 1.0)
-                    };
-                    let filled = (ratio * bar_width as f64).round() as usize;
-                    let empty = bar_width.saturating_sub(filled);
-                    let bar = format!("[{}{}] ", "#".repeat(filled), ".".repeat(empty));
-                    spans.push(Span::styled(bar, Style::default().fg(Color::Cyan)));
-                }
-
-                if show_pct {
-                    let pct = if dir_size == 0 {
-                        0.0
-                    } else {
-                        (child_size as f64 / dir_size as f64) * 100.0
-                    };
-                    spans.push(Span::styled(
-                        format!("{pct:5.1}% "),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-
-                spans.push(Span::styled(format!("{flag} "), flag_style));
-
                 let items_suffix = if show_items_col {
                     format!(" ({})", format_count(child.total_items()))
                 } else {
                     String::new()
                 };
-
-                let fixed_used = 2
-                    + 10
-                    + if bar_width > 0 { bar_width + 3 } else { 0 }
-                    + if show_pct { 7 } else { 0 }
-                    + 2
-                    + items_suffix.len();
-                let name_budget = width.saturating_sub(fixed_used).max(8);
-
                 let raw_name = child.display_name();
                 let display_name = match child.kind {
                     NodeKind::Dir => format!("{raw_name}/"),
                     NodeKind::Symlink => format!("{raw_name}@"),
                     _ => raw_name.into_owned(),
                 };
-                let clipped_name = right_truncate(&display_name, name_budget);
-
-                let name_style = match child.kind {
-                    NodeKind::Dir => Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                    NodeKind::Symlink => Style::default().fg(Color::Magenta),
-                    _ => Style::default(),
+                build_entry_list_item(
+                    *marked,
+                    child_size,
+                    max_entry_size,
+                    dir_size,
+                    app.unit_mode,
+                    child.flags,
+                    child.kind,
+                    &display_name,
+                    false,
+                    &items_suffix,
+                    width,
+                    bar_width,
+                    show_pct,
+                )
+            }
+            VisibleRow::Flat { flat_index, marked } => {
+                let entry = &app.flat_entries[*flat_index];
+                let entry_size = entry.size(app.size_mode);
+                let suffix = if width >= 95 {
+                    if let Some(cat) = entry.category {
+                        if app.show_items {
+                            format!(" [{cat}, {}]", format_count(entry.total_items))
+                        } else {
+                            format!(" [{cat}]")
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
                 };
-
-                spans.push(Span::styled(clipped_name, name_style));
-                if !items_suffix.is_empty() {
-                    spans.push(Span::styled(
-                        items_suffix,
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                }
-
-                ListItem::new(Line::from(spans))
+                build_entry_list_item(
+                    *marked,
+                    entry_size,
+                    max_entry_size,
+                    dir_size,
+                    app.unit_mode,
+                    entry.flags,
+                    entry.kind,
+                    &entry.rel_path,
+                    true,
+                    &suffix,
+                    width,
+                    bar_width,
+                    show_pct,
+                )
             }
         })
         .collect();
@@ -463,15 +512,131 @@ fn render_list(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_entry_list_item<'a>(
+    marked: bool,
+    entry_size: u64,
+    max_entry_size: u64,
+    dir_size: u64,
+    unit_mode: crate::tree::UnitMode,
+    flags: crate::tree::NodeFlags,
+    kind: NodeKind,
+    display_name: &str,
+    truncate_left: bool,
+    suffix: &str,
+    width: usize,
+    bar_width: usize,
+    show_pct: bool,
+) -> ListItem<'a> {
+    let size_str = format_size(entry_size, unit_mode);
+    let mark = if marked { "*" } else { " " };
+    let mark_style = if marked {
+        Style::default()
+            .fg(Color::Magenta)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let flag = flags.badge();
+    let flag_style = if flags.read_error {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if flags.partial_error {
+        Style::default().fg(Color::Yellow)
+    } else if flags.dataless {
+        Style::default().fg(Color::Blue)
+    } else if flags.hardlink_dedup {
+        Style::default().fg(Color::Magenta)
+    } else {
+        Style::default()
+    };
+
+    let mut spans = vec![
+        Span::styled(format!("{mark} "), mark_style),
+        Span::styled(
+            format!("{size_str:>9} "),
+            Style::default().fg(Color::Yellow),
+        ),
+    ];
+
+    if bar_width > 0 {
+        let ratio = if max_entry_size == 0 {
+            0.0
+        } else {
+            (entry_size as f64 / max_entry_size as f64).clamp(0.0, 1.0)
+        };
+        let filled = (ratio * bar_width as f64).round() as usize;
+        let empty = bar_width.saturating_sub(filled);
+        let bar = format!("[{}{}] ", "#".repeat(filled), ".".repeat(empty));
+        spans.push(Span::styled(bar, Style::default().fg(Color::Cyan)));
+    }
+
+    if show_pct {
+        let pct = if dir_size == 0 {
+            0.0
+        } else {
+            (entry_size as f64 / dir_size as f64) * 100.0
+        };
+        spans.push(Span::styled(
+            format!("{pct:5.1}% "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    spans.push(Span::styled(format!("{flag} "), flag_style));
+
+    let fixed_used = 2
+        + 10
+        + if bar_width > 0 { bar_width + 3 } else { 0 }
+        + if show_pct { 7 } else { 0 }
+        + 2
+        + suffix.chars().count();
+    let name_budget = width.saturating_sub(fixed_used).max(8);
+
+    let clipped_name = if truncate_left {
+        left_truncate(display_name, name_budget)
+    } else {
+        right_truncate(display_name, name_budget)
+    };
+
+    let name_style = match kind {
+        NodeKind::Dir => Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+        NodeKind::Symlink => Style::default().fg(Color::Magenta),
+        _ => Style::default(),
+    };
+
+    spans.push(Span::styled(clipped_name, name_style));
+    if !suffix.is_empty() {
+        spans.push(Span::styled(
+            suffix.to_string(),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    ListItem::new(Line::from(spans))
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let top_line = if let Some(msg) = app.active_toast() {
+    let width = area.width as usize;
+    let top_line = if let Some((msg, kind)) = app.active_toast() {
+        let (prefix, color) = match kind {
+            ToastKind::Success => (" ✓ ", Color::Green),
+            ToastKind::Warning => (" ⚠ ", Color::Yellow),
+        };
+        let budget = width.saturating_sub(4).max(8);
+        let clipped = truncate_toast(msg, budget);
         Line::from(vec![
-            Span::styled(" ✓ ", Style::default().fg(Color::Green)),
-            Span::styled(msg, Style::default().fg(Color::Green)),
+            Span::styled(prefix, Style::default().fg(color)),
+            Span::styled(clipped, Style::default().fg(color)),
         ])
     } else if app.filter_editing {
         Line::from(Span::styled(
-            " Type to filter  |  Enter: apply  |  Esc: clear",
+            right_truncate(
+                " Type to filter  |  Enter: apply  |  Esc: clear",
+                width.max(8),
+            ),
             Style::default().fg(Color::Cyan),
         ))
     } else {
@@ -488,35 +653,195 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 format_size(app.session_deleted_bytes, app.unit_mode)
             ));
         }
-        let session_text = if session_parts.is_empty() {
-            "Ready — d moves safely to Trash".to_string()
-        } else {
+        let session_text = if !session_parts.is_empty() {
             session_parts.join("  |  ")
+        } else {
+            match app.view {
+                BrowseView::Dir => "Ready — y copies path, d moves safely to Trash".to_string(),
+                BrowseView::TopFiles => {
+                    "Top Files — Enter locates folder, y copies path, d moves to Trash".to_string()
+                }
+                BrowseView::CleanableCaches => {
+                    "Cleanable Caches — Enter locates folder, Space marks, d moves to Trash"
+                        .to_string()
+                }
+            }
         };
         Line::from(Span::styled(
-            format!(" {session_text}"),
+            right_truncate(&format!(" {session_text}"), width.max(8)),
             Style::default().fg(Color::DarkGray),
         ))
     };
 
-    let keys_line = Line::from(Span::styled(
-        " ↑↓/jk Move  Enter Open  Space Mark  d Trash  D PermDel  / Filter  s Sort  a Apparent  r Rescan  ? Help  q Quit",
-        Style::default().fg(Color::DarkGray),
-    ));
+    let keys_line = build_shortcut_line(app, width);
 
-    let footer = Paragraph::new(vec![top_line, keys_line]).block(
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
+    let footer = if area.height >= 3 {
+        Paragraph::new(vec![top_line, keys_line]).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+    } else {
+        Paragraph::new(vec![keys_line])
+    };
     frame.render_widget(footer, area);
+}
+
+fn build_shortcut_line(app: &App, width: usize) -> Line<'static> {
+    if app.filter_editing {
+        const FILTER_TIERS: &[&[(&str, &str)]] = &[
+            &[("Enter", "Apply"), ("Esc", "Clear"), ("Bksp", "Edit")],
+            &[("Enter", "Apply"), ("Esc", "Clear")],
+        ];
+        return select_shortcut_tier(FILTER_TIERS, width);
+    }
+
+    match app.view {
+        BrowseView::Dir => {
+            const DIR_TIERS: &[&[(&str, &str)]] = &[
+                &[
+                    ("↑↓/jk", "Move"),
+                    ("Enter", "Open"),
+                    ("Space", "Mark"),
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("/", "Filter"),
+                    ("f", "TopFiles"),
+                    ("C", "Caches"),
+                    ("s", "Sort"),
+                    ("r", "Rescan"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[
+                    ("jk", "Move"),
+                    ("Enter", "Open"),
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("/", "Filter"),
+                    ("f", "TopFiles"),
+                    ("C", "Caches"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[
+                    ("jk", "Move"),
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("/", "Filter"),
+                    ("f", "Files"),
+                    ("C", "Caches"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("f", "Files"),
+                    ("C", "Caches"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[("y", "Copy"), ("d", "Trash"), ("?", "Help"), ("q", "Quit")],
+            ];
+            select_shortcut_tier(DIR_TIERS, width)
+        }
+        BrowseView::TopFiles | BrowseView::CleanableCaches => {
+            const FLAT_TIERS: &[&[(&str, &str)]] = &[
+                &[
+                    ("↑↓/jk", "Move"),
+                    ("Enter", "Locate"),
+                    ("Space", "Mark"),
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("/", "Filter"),
+                    ("f", "TopFiles"),
+                    ("C", "Caches"),
+                    ("Esc", "Back"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[
+                    ("jk", "Move"),
+                    ("Enter", "Locate"),
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("/", "Filter"),
+                    ("Esc", "Back"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[
+                    ("y", "Copy"),
+                    ("d", "Trash"),
+                    ("Esc", "Back"),
+                    ("?", "Help"),
+                    ("q", "Quit"),
+                ],
+                &[("y", "Copy"), ("Esc", "Back"), ("?", "Help"), ("q", "")],
+            ];
+            select_shortcut_tier(FLAT_TIERS, width)
+        }
+    }
+}
+
+fn select_shortcut_tier(tiers: &[&[(&'static str, &'static str)]], width: usize) -> Line<'static> {
+    let chosen = tiers
+        .iter()
+        .find(|tier| shortcut_tier_width(tier) <= width)
+        .or_else(|| tiers.last())
+        .copied()
+        .unwrap_or(&[]);
+
+    let key_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(Color::DarkGray);
+
+    let mut spans = vec![Span::raw(" ")];
+    for (idx, &(key, desc)) in chosen.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, key_style));
+        if !desc.is_empty() {
+            spans.push(Span::styled(format!(" {desc}"), label_style));
+        }
+    }
+    Line::from(spans)
+}
+
+fn shortcut_tier_width(tier: &[(&str, &str)]) -> usize {
+    let mut total = 1; // leading space
+    for (idx, &(key, desc)) in tier.iter().enumerate() {
+        if idx > 0 {
+            total += 2;
+        }
+        total += key.chars().count();
+        if !desc.is_empty() {
+            total += 1 + desc.chars().count();
+        }
+    }
+    total
+}
+
+fn truncate_toast(msg: &str, max_chars: usize) -> String {
+    if msg.chars().count() <= max_chars || max_chars <= 2 {
+        return msg.to_string();
+    }
+    if let Some((prefix, rest)) = msg.split_once(": ") {
+        let prefix_len = prefix.chars().count() + 2;
+        if prefix_len + 6 <= max_chars {
+            let tail_budget = max_chars - prefix_len;
+            return format!("{prefix}: {}", left_truncate(rest, tail_budget));
+        }
+    }
+    right_truncate(msg, max_chars)
 }
 
 fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
     match modal {
         Modal::ConfirmTrash { targets } => {
-            let box_area = centered_rect(64, 46, area);
-            frame.render_widget(Clear, box_area);
             let total_bytes: u64 = targets
                 .iter()
                 .map(|t| match app.size_mode {
@@ -562,6 +887,8 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 )),
             ]);
 
+            let box_area = centered_modal(64, 52, lines.len() as u16 + 1, area);
+            frame.render_widget(Clear, box_area);
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -573,8 +900,6 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
             frame.render_widget(widget, box_area);
         }
         Modal::ConfirmPermanent { targets, input } => {
-            let box_area = centered_rect(66, 48, area);
-            frame.render_widget(Clear, box_area);
             let total_bytes: u64 = targets
                 .iter()
                 .map(|t| match app.size_mode {
@@ -623,6 +948,8 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 ]),
             ]);
 
+            let box_area = centered_modal(66, 56, lines.len() as u16 + 1, area);
+            frame.render_widget(Clear, box_area);
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -748,8 +1075,6 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
             detail,
             suggest_permanent,
         } => {
-            let box_area = centered_rect(68, 44, area);
-            frame.render_widget(Clear, box_area);
             let mut lines = vec![Line::from("")];
             for line in detail.lines() {
                 lines.push(Line::from(format!(" {line}")));
@@ -766,6 +1091,8 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 Style::default().fg(Color::DarkGray),
             )));
 
+            let box_area = centered_modal(68, 52, lines.len() as u16 + 1, area);
+            frame.render_widget(Clear, box_area);
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -776,9 +1103,9 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 .wrap(Wrap { trim: false });
             frame.render_widget(widget, box_area);
         }
-        Modal::Info { lines: info_lines } => {
-            let box_area = centered_rect(72, 46, area);
-            frame.render_widget(Clear, box_area);
+        Modal::Info {
+            lines: info_lines, ..
+        } => {
             let mut lines = vec![Line::from("")];
             for (k, v) in info_lines {
                 lines.push(Line::from(vec![
@@ -787,11 +1114,25 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                 ]));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                " Press Enter, i, or Esc to close",
-                Style::default().fg(Color::DarkGray),
-            )));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    " [y]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Copy path    ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[Enter / i / Esc]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Close", Style::default().fg(Color::DarkGray)),
+            ]));
 
+            let box_area = centered_modal(74, 56, lines.len() as u16 + 1, area);
+            frame.render_widget(Clear, box_area);
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -803,46 +1144,48 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
             frame.render_widget(widget, box_area);
         }
         Modal::Help => {
-            let box_area = centered_rect(74, 70, area);
-            frame.render_widget(Clear, box_area);
             let lines = vec![
-                Line::from(""),
                 Line::from(Span::styled(
                     " Navigation",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("   Up/k, Down/j      Move cursor"),
-                Line::from("   Enter/Right/l     Enter selected directory"),
-                Line::from("   Backspace/Left/h  Return to parent directory"),
-                Line::from("   g / G             Jump to top / bottom"),
-                Line::from("   PgUp / PgDn       Scroll one page"),
+                Line::from("   ↑↓ / j k          Move cursor          g / G       Top / bottom"),
+                Line::from("   Enter / → / l     Open dir (or locate item in flat views)"),
+                Line::from("   Bksp / ← / h      Parent dir / exit flat view   PgUp/PgDn Page"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " Actions & Views",
+                    " Actions & Discovery",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("   Space             Toggle multi-select mark"),
-                Line::from("   d                 Move focused/marked item(s) to Trash"),
-                Line::from("   D                 Permanent delete (requires typing 'yes')"),
-                Line::from("   /                 Filter current directory (Esc clears)"),
-                Line::from("   s                 Cycle sort (Size / Name / Items)"),
-                Line::from("   a                 Toggle Disk Usage vs Apparent Size"),
-                Line::from("   u                 Toggle IEC (KiB/MiB) vs SI (KB/MB)"),
-                Line::from("   c                 Toggle item count column"),
-                Line::from("   i                 Show item details"),
+                Line::from("   Space             Toggle multi-select mark (*)"),
+                Line::from("   y                 Copy focused/marked path(s) (local + SSH)"),
+                Line::from("   d / D             Move to Trash / Permanent delete ('yes')"),
+                Line::from("   f                 Toggle Top Files view across subdirs"),
+                Line::from("   C                 Toggle Cleanable Caches view (build/deps)"),
+                Line::from("   /                 Live filter (Esc clears filter / exits view)"),
+                Line::from("   i                 Item details & modified time (y copies path)"),
                 Line::from("   r                 Rescan current directory"),
-                Line::from("   q / Ctrl-C        Quit"),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " Flags:  ! unreadable   . child error   C cloud/dataless   H hardlink",
+                    " Display",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from("   s Sort  a Disk/Apparent  u IEC/SI  c Counts  ? Help  q Quit"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Flags: ! unreadable  . child error  C cloud/dataless  H hardlink",
                     Style::default().fg(Color::DarkGray),
                 )),
             ];
 
+            let box_area = centered_modal(78, 70, lines.len() as u16, area);
+            frame.render_widget(Clear, box_area);
             let widget = Paragraph::new(lines)
                 .block(
                     Block::default()
@@ -876,6 +1219,15 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
+fn centered_modal(percent_x: u16, min_width: u16, content_lines: u16, area: Rect) -> Rect {
+    let height = content_lines.saturating_add(2).min(area.height);
+    let pct_w = ((area.width as u32 * percent_x as u32) / 100) as u16;
+    let width = pct_w.max(min_width).min(area.width);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect::new(x, y, width, height)
+}
+
 fn left_truncate(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars || max_chars <= 2 {
@@ -892,4 +1244,89 @@ fn right_truncate(text: &str, max_chars: usize) -> String {
     }
     let head: String = text.chars().take(max_chars - 1).collect();
     format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Node, NodeFlags, SizeMode, UnitMode};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn sample_app() -> App {
+        let child = Node::new(
+            OsString::from("sample.bin"),
+            4096,
+            4096,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let root = Node::new(
+            OsString::from("root"),
+            4096,
+            4096,
+            1,
+            NodeKind::Dir,
+            NodeFlags::default(),
+            vec![child],
+        );
+        App::new_browsing(
+            root,
+            PathBuf::from("/tmp/root"),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        )
+    }
+
+    fn render_to_string(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|frame| render(frame, app))
+            .expect("draw frame");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn renders_unclipped_header_and_shortcuts_on_80x24_and_50x24() {
+        let app = sample_app();
+
+        for width in [80u16, 50u16] {
+            let screen = render_to_string(&app, width, 24);
+            assert!(
+                screen.contains("Total:"),
+                "header summary line clipped at width {width}:\n{screen}"
+            );
+            assert!(
+                screen.contains("y Copy") && screen.contains("? Help") && screen.contains("q Quit"),
+                "footer shortcuts clipped at width {width}:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_complete_help_modal_on_80x24() {
+        let mut app = sample_app();
+        app.modal = Some(Modal::Help);
+
+        let screen = render_to_string(&app, 80, 24);
+        assert!(
+            screen.contains("Navigation")
+                && screen.contains("Copy focused/marked path(s)")
+                && screen.contains("Flags: ! unreadable"),
+            "help modal clipped on 80x24:\n{screen}"
+        );
+    }
 }

@@ -207,53 +207,92 @@ impl Node {
     }
 
     /// Removes `child_indices` from the node at `nav_stack` and updates all ancestor totals.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn remove_children(
         &mut self,
         nav_stack: &[usize],
         child_indices: &[usize],
     ) -> RemovedStats {
-        if child_indices.is_empty() {
+        let paths: Vec<Vec<usize>> = child_indices
+            .iter()
+            .map(|&idx| {
+                let mut path = Vec::with_capacity(nav_stack.len() + 1);
+                path.extend_from_slice(nav_stack);
+                path.push(idx);
+                path
+            })
+            .collect();
+        self.remove_paths(&paths)
+    }
+
+    /// Removes nodes at arbitrary index paths from the tree and updates all ancestor totals.
+    ///
+    /// Overlapping descendant paths are dropped and remaining paths are removed in descending
+    /// lexicographic order so sibling index shifts never invalidate subsequent removals.
+    pub fn remove_paths(&mut self, paths: &[Vec<usize>]) -> RemovedStats {
+        if paths.is_empty() {
             return RemovedStats::default();
         }
 
-        let mut unique_indices = child_indices.to_vec();
-        unique_indices.sort_unstable_by(|a, b| b.cmp(a));
-        unique_indices.dedup();
+        // Keep non-empty paths, deduplicate, and drop any path covered by an ancestor path.
+        let mut sorted: Vec<Vec<usize>> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
+        sorted.sort();
+        sorted.dedup();
 
-        let stats = {
-            let Some(target) = self.resolve_node_mut(nav_stack) else {
-                return RemovedStats::default();
+        let mut disjoint: Vec<Vec<usize>> = Vec::with_capacity(sorted.len());
+        for path in sorted {
+            if disjoint
+                .last()
+                .is_some_and(|prev| path.len() > prev.len() && path.starts_with(prev))
+            {
+                continue;
+            }
+            disjoint.push(path);
+        }
+
+        // Remove in descending lexicographic order so higher sibling indices are removed first.
+        disjoint.sort_by(|a, b| b.cmp(a));
+
+        let mut total = RemovedStats::default();
+        for path in disjoint {
+            let (parent_stack, last) = path.split_at(path.len() - 1);
+            let child_idx = last[0];
+
+            let removed_one = {
+                let Some(parent) = self.resolve_node_mut(parent_stack) else {
+                    continue;
+                };
+                if child_idx >= parent.children.len() {
+                    continue;
+                }
+                let removed = parent.children.remove(child_idx);
+                RemovedStats {
+                    disk_size: removed.disk_size,
+                    apparent_size: removed.apparent_size,
+                    items: removed.total_items(),
+                }
             };
 
-            let mut stats = RemovedStats::default();
-            for idx in unique_indices {
-                if idx < target.children.len() {
-                    let removed = target.children.remove(idx);
-                    stats.disk_size = stats.disk_size.saturating_add(removed.disk_size);
-                    stats.apparent_size = stats.apparent_size.saturating_add(removed.apparent_size);
-                    stats.items = stats.items.saturating_add(removed.total_items());
+            if removed_one.items > 0 {
+                let mut current = &mut *self;
+                apply_removal_delta(current, removed_one);
+                for &idx in parent_stack {
+                    if let Some(next) = current.children.get_mut(idx) {
+                        apply_removal_delta(next, removed_one);
+                        current = next;
+                    } else {
+                        break;
+                    }
                 }
-            }
-            stats
-        };
-
-        if stats.items == 0 {
-            return stats;
-        }
-
-        // Subtract removed totals from the target directory and every ancestor up to root.
-        let mut current = self;
-        apply_removal_delta(current, stats);
-        for &idx in nav_stack {
-            if let Some(next) = current.children.get_mut(idx) {
-                apply_removal_delta(next, stats);
-                current = next;
-            } else {
-                break;
+                total.disk_size = total.disk_size.saturating_add(removed_one.disk_size);
+                total.apparent_size = total
+                    .apparent_size
+                    .saturating_add(removed_one.apparent_size);
+                total.items = total.items.saturating_add(removed_one.items);
             }
         }
 
-        stats
+        total
     }
 
     /// Replaces the subtree at `nav_stack` with `new_node`, adjusting all ancestor totals.
@@ -455,6 +494,48 @@ mod tests {
         assert_eq!(root.disk_size, 4096);
         assert_eq!(root.apparent_size, 100);
         assert_eq!(root.descendant_count, 2);
+    }
+
+    #[test]
+    fn remove_paths_across_multiple_depths_updates_all_ancestors() {
+        let deep_a = file_node("deep_a.bin", 4096, 3000);
+        let deep_b = file_node("deep_b.bin", 8192, 6000);
+        let deep_keep = file_node("deep_keep.bin", 2048, 1500);
+        let nested = dir_node("nested", vec![deep_a, deep_b, deep_keep]);
+        let branch_a = dir_node(
+            "branch_a",
+            vec![nested, file_node("sibling.bin", 1024, 500)],
+        );
+        let cache = dir_node("node_modules", vec![file_node("pkg.js", 16384, 12000)]);
+        let branch_b = dir_node("branch_b", vec![cache, file_node("keep.rs", 512, 200)]);
+        let mut root = dir_node("root", vec![branch_a, branch_b]);
+
+        // Remove two siblings inside branch_a/nested, one file in branch_a, and branch_b/node_modules
+        // (plus a redundant descendant path inside node_modules to verify prefix deduplication).
+        let stats = root.remove_paths(&[
+            vec![0, 0, 0],
+            vec![0, 0, 1],
+            vec![0, 1],
+            vec![1, 0],
+            vec![1, 0, 0],
+        ]);
+
+        assert_eq!(stats.disk_size, 4096 + 8192 + 1024 + 16384);
+        assert_eq!(stats.apparent_size, 3000 + 6000 + 500 + 12000);
+        assert_eq!(stats.items, 1 + 1 + 1 + 2);
+
+        assert_eq!(root.disk_size, 2048 + 512);
+        assert_eq!(root.apparent_size, 1500 + 200);
+        assert_eq!(root.children[0].disk_size, 2048);
+        assert_eq!(root.children[0].children.len(), 1);
+        assert_eq!(root.children[0].children[0].children.len(), 1);
+        assert_eq!(
+            root.children[0].children[0].children[0].display_name(),
+            "deep_keep.bin"
+        );
+        assert_eq!(root.children[1].disk_size, 512);
+        assert_eq!(root.children[1].children.len(), 1);
+        assert_eq!(root.children[1].children[0].display_name(), "keep.rs");
     }
 
     #[test]

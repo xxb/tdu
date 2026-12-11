@@ -1,4 +1,8 @@
 use crate::delete::{execute_deletes, DeleteEvent, DeleteMode, DeleteOutcome, DeleteTarget};
+use crate::discovery::{
+    collect_cleanable_caches, collect_top_files, inspect_modified_label, sort_flat_entries,
+    FlatEntry, TOP_FILES_LIMIT,
+};
 use crate::scanner::{scan, ScanConfig, ScanProgress};
 use crate::tree::{format_count, format_size, Node, NodeKind, SizeMode, SortOrder, UnitMode};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -10,6 +14,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TOAST_TTL: Duration = Duration::from_secs(6);
+
+/// Active browsing view inside `AppScreen::Browsing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseView {
+    Dir,
+    TopFiles,
+    CleanableCaches,
+}
+
+/// Visual severity for footer toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Warning,
+}
 
 /// Active top-level application screen.
 pub enum AppScreen {
@@ -50,15 +69,17 @@ pub enum Modal {
     },
     Info {
         lines: Vec<(String, String)>,
+        path: PathBuf,
     },
     Help,
 }
 
-/// A visible row in the current directory list.
+/// A visible row in the current directory or discovery list.
 #[derive(Debug, Clone)]
 pub enum VisibleRow {
     ParentDir,
     Child { child_index: usize, marked: bool },
+    Flat { flat_index: usize, marked: bool },
 }
 
 /// Core TUI state machine.
@@ -69,6 +90,9 @@ pub struct App {
     pub root_path: PathBuf,
     pub nav_stack: Vec<usize>,
     pub cursor_stack: Vec<usize>,
+    pub view: BrowseView,
+    pub flat_entries: Vec<FlatEntry>,
+    pub flat_cursor: usize,
     pub selected: HashSet<usize>,
     pub filter: Option<String>,
     pub filter_editing: bool,
@@ -79,10 +103,12 @@ pub struct App {
     pub modal: Option<Modal>,
     pub session_trashed_bytes: u64,
     pub session_deleted_bytes: u64,
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<(String, ToastKind, Instant)>,
     pub tick_count: u64,
     pub should_quit: bool,
     pub exit_error: Option<String>,
+    #[cfg(test)]
+    pub last_copied: Option<String>,
 }
 
 impl App {
@@ -108,6 +134,9 @@ impl App {
             root_path,
             nav_stack: Vec::new(),
             cursor_stack: vec![0],
+            view: BrowseView::Dir,
+            flat_entries: Vec::new(),
+            flat_cursor: 0,
             selected: HashSet::new(),
             filter: None,
             filter_editing: false,
@@ -122,6 +151,8 @@ impl App {
             tick_count: 0,
             should_quit: false,
             exit_error: None,
+            #[cfg(test)]
+            last_copied: None,
         }
     }
 
@@ -146,6 +177,9 @@ impl App {
             root_path,
             nav_stack: Vec::new(),
             cursor_stack: vec![0],
+            view: BrowseView::Dir,
+            flat_entries: Vec::new(),
+            flat_cursor: 0,
             selected: HashSet::new(),
             filter: None,
             filter_editing: false,
@@ -160,18 +194,27 @@ impl App {
             tick_count: 0,
             should_quit: false,
             exit_error: None,
+            last_copied: None,
         }
     }
 
     pub fn current_cursor(&self) -> usize {
-        self.cursor_stack.last().copied().unwrap_or(0)
+        if self.view == BrowseView::Dir {
+            self.cursor_stack.last().copied().unwrap_or(0)
+        } else {
+            self.flat_cursor
+        }
     }
 
     fn set_current_cursor(&mut self, value: usize) {
-        if let Some(last) = self.cursor_stack.last_mut() {
-            *last = value;
+        if self.view == BrowseView::Dir {
+            if let Some(last) = self.cursor_stack.last_mut() {
+                *last = value;
+            } else {
+                self.cursor_stack.push(value);
+            }
         } else {
-            self.cursor_stack.push(value);
+            self.flat_cursor = value;
         }
     }
 
@@ -186,37 +229,66 @@ impl App {
         }
     }
 
-    /// Computes visible rows (optional `../` plus filtered children).
+    /// Computes visible rows for the active browsing or discovery view.
     pub fn visible_rows(&self) -> Vec<VisibleRow> {
-        let Some(dir) = self.current_dir() else {
-            return Vec::new();
-        };
-
-        let mut rows = Vec::new();
-        if !self.nav_stack.is_empty() {
-            rows.push(VisibleRow::ParentDir);
-        }
-
         let needle = self
             .filter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase());
+            .map(str::to_lowercase);
 
-        for (idx, child) in dir.children.iter().enumerate() {
-            if let Some(ref query) = needle {
-                if !child.display_name().to_lowercase().contains(query) {
-                    continue;
+        match self.view {
+            BrowseView::Dir => {
+                let Some(dir) = self.current_dir() else {
+                    return Vec::new();
+                };
+
+                let mut rows = Vec::new();
+                if !self.nav_stack.is_empty() {
+                    rows.push(VisibleRow::ParentDir);
                 }
-            }
-            rows.push(VisibleRow::Child {
-                child_index: idx,
-                marked: self.selected.contains(&idx),
-            });
-        }
 
-        rows
+                for (idx, child) in dir.children.iter().enumerate() {
+                    if let Some(ref query) = needle {
+                        if !child.display_name().to_lowercase().contains(query) {
+                            continue;
+                        }
+                    }
+                    rows.push(VisibleRow::Child {
+                        child_index: idx,
+                        marked: self.selected.contains(&idx),
+                    });
+                }
+
+                rows
+            }
+            BrowseView::TopFiles => (0..self.flat_entries.len())
+                .map(|idx| VisibleRow::Flat {
+                    flat_index: idx,
+                    marked: self.selected.contains(&idx),
+                })
+                .collect(),
+            BrowseView::CleanableCaches => {
+                let mut rows = Vec::new();
+                for (idx, entry) in self.flat_entries.iter().enumerate() {
+                    if let Some(ref query) = needle {
+                        let matches_path = entry.rel_path.to_lowercase().contains(query);
+                        let matches_cat = entry
+                            .category
+                            .is_some_and(|cat| cat.to_lowercase().contains(query));
+                        if !matches_path && !matches_cat {
+                            continue;
+                        }
+                    }
+                    rows.push(VisibleRow::Flat {
+                        flat_index: idx,
+                        marked: self.selected.contains(&idx),
+                    });
+                }
+                rows
+            }
+        }
     }
 
     fn clamp_cursor(&mut self) {
@@ -230,13 +302,17 @@ impl App {
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.toast = Some((msg.into(), ToastKind::Success, Instant::now()));
     }
 
-    pub fn active_toast(&self) -> Option<&str> {
-        self.toast.as_ref().and_then(|(msg, at)| {
+    pub fn set_warning_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), ToastKind::Warning, Instant::now()));
+    }
+
+    pub fn active_toast(&self) -> Option<(&str, ToastKind)> {
+        self.toast.as_ref().and_then(|(msg, kind, at)| {
             if at.elapsed() <= TOAST_TTL {
-                Some(msg.as_str())
+                Some((msg.as_str(), *kind))
             } else {
                 None
             }
@@ -247,7 +323,7 @@ impl App {
     pub fn on_tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
 
-        if let Some((_, at)) = &self.toast {
+        if let Some((_, _, at)) = &self.toast {
             if at.elapsed() > TOAST_TTL {
                 self.toast = None;
             }
@@ -331,7 +407,11 @@ impl App {
                         root.replace_subtree(&target_nav, rescanned);
                     }
                     self.selected.clear();
-                    self.clamp_cursor();
+                    if self.view != BrowseView::Dir {
+                        self.rebuild_flat_entries();
+                    } else {
+                        self.clamp_cursor();
+                    }
                     self.set_toast("Directory rescanned");
                 }
                 Err(err) => {
@@ -350,13 +430,17 @@ impl App {
     fn apply_delete_outcome(&mut self, outcome: DeleteOutcome) {
         self.modal = None;
 
-        if !outcome.succeeded_indices.is_empty() {
-            let count = outcome.succeeded_indices.len();
+        if !outcome.succeeded_tree_paths.is_empty() {
+            let count = outcome.succeeded_tree_paths.len();
             if let Some(root) = &mut self.root {
-                root.remove_children(&self.nav_stack, &outcome.succeeded_indices);
+                root.remove_paths(&outcome.succeeded_tree_paths);
             }
             self.selected.clear();
-            self.clamp_cursor();
+            if self.view != BrowseView::Dir {
+                self.rebuild_flat_entries();
+            } else {
+                self.clamp_cursor();
+            }
 
             let removed_bytes = match self.size_mode {
                 SizeMode::Disk => outcome.succeeded_disk_bytes,
@@ -449,9 +533,24 @@ impl App {
                     self.set_current_cursor(len - 1);
                 }
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.enter_selected(),
-            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => self.go_parent(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if self.view != BrowseView::Dir {
+                    self.locate_selected_flat_entry();
+                } else {
+                    self.enter_selected();
+                }
+            }
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                if self.view != BrowseView::Dir {
+                    self.exit_flat_view();
+                } else {
+                    self.go_parent();
+                }
+            }
             KeyCode::Char(' ') => self.toggle_selection(),
+            KeyCode::Char('y') => self.yank_paths(),
+            KeyCode::Char('f') => self.toggle_flat_view(BrowseView::TopFiles),
+            KeyCode::Char('C') => self.toggle_flat_view(BrowseView::CleanableCaches),
             KeyCode::Char('d') => self.prompt_delete(DeleteMode::Trash),
             KeyCode::Char('D') => self.prompt_delete(DeleteMode::Permanent),
             KeyCode::Char('/') => {
@@ -464,7 +563,13 @@ impl App {
                 if self.filter.is_some() {
                     self.filter = None;
                     self.selected.clear();
-                    self.clamp_cursor();
+                    if self.view == BrowseView::TopFiles {
+                        self.rebuild_flat_entries();
+                    } else {
+                        self.clamp_cursor();
+                    }
+                } else if self.view != BrowseView::Dir {
+                    self.exit_flat_view();
                 }
             }
             KeyCode::Char('s') => self.cycle_sort(),
@@ -506,25 +611,39 @@ impl App {
                     self.filter = None;
                 }
                 self.selected.clear();
-                self.clamp_cursor();
+                if self.view == BrowseView::TopFiles {
+                    self.rebuild_flat_entries();
+                } else {
+                    self.clamp_cursor();
+                }
             }
             KeyCode::Esc => {
                 self.filter_editing = false;
                 self.filter = None;
                 self.selected.clear();
-                self.clamp_cursor();
+                if self.view == BrowseView::TopFiles {
+                    self.rebuild_flat_entries();
+                } else {
+                    self.clamp_cursor();
+                }
             }
             KeyCode::Backspace => {
                 if let Some(ref mut f) = self.filter {
                     f.pop();
                 }
                 self.selected.clear();
+                if self.view == BrowseView::TopFiles {
+                    self.rebuild_flat_entries();
+                }
                 self.set_current_cursor(0);
             }
             KeyCode::Char(c) => {
                 let buf = self.filter.get_or_insert_with(String::new);
                 buf.push(c);
                 self.selected.clear();
+                if self.view == BrowseView::TopFiles {
+                    self.rebuild_flat_entries();
+                }
                 self.set_current_cursor(0);
             }
             _ => {}
@@ -607,14 +726,15 @@ impl App {
                     });
                 }
             },
-            Modal::Info { lines } => {
-                if !matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i')
-                ) {
-                    self.modal = Some(Modal::Info { lines });
+            Modal::Info { lines, path } => match key.code {
+                KeyCode::Char('y') => {
+                    self.copy_paths_to_clipboard(&[path], false);
                 }
-            }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {}
+                _ => {
+                    self.modal = Some(Modal::Info { lines, path });
+                }
+            },
             Modal::Help => {
                 if !matches!(
                     key.code,
@@ -662,6 +782,7 @@ impl App {
                 self.resort_current_dir();
                 self.clamp_cursor();
             }
+            VisibleRow::Flat { .. } => {}
         }
     }
 
@@ -685,46 +806,311 @@ impl App {
         let Some(row) = rows.get(self.current_cursor()).cloned() else {
             return;
         };
-        if let VisibleRow::Child { child_index, .. } = row {
-            if !self.selected.remove(&child_index) {
-                self.selected.insert(child_index);
+        match row {
+            VisibleRow::Child { child_index, .. } => {
+                if !self.selected.remove(&child_index) {
+                    self.selected.insert(child_index);
+                }
+                self.move_cursor(1);
             }
-            self.move_cursor(1);
+            VisibleRow::Flat { flat_index, .. } => {
+                if !self.selected.remove(&flat_index) {
+                    self.selected.insert(flat_index);
+                }
+                self.move_cursor(1);
+            }
+            VisibleRow::ParentDir => {}
+        }
+    }
+
+    fn toggle_flat_view(&mut self, target: BrowseView) {
+        if self.view == target {
+            self.exit_flat_view();
+            return;
+        }
+        self.view = target;
+        self.flat_cursor = 0;
+        self.selected.clear();
+        self.filter = None;
+        self.filter_editing = false;
+        self.rebuild_flat_entries();
+    }
+
+    fn exit_flat_view(&mut self) {
+        self.view = BrowseView::Dir;
+        self.flat_entries.clear();
+        self.flat_cursor = 0;
+        self.selected.clear();
+        self.filter = None;
+        self.filter_editing = false;
+        self.resort_current_dir();
+        self.clamp_cursor();
+    }
+
+    fn rebuild_flat_entries(&mut self) {
+        match self.view {
+            BrowseView::Dir => {
+                self.flat_entries.clear();
+            }
+            BrowseView::TopFiles => {
+                let base_path = self.current_path();
+                self.flat_entries = match self.current_dir() {
+                    Some(dir) => collect_top_files(
+                        dir,
+                        &self.nav_stack,
+                        &base_path,
+                        self.size_mode,
+                        self.sort_order,
+                        self.filter.as_deref(),
+                        TOP_FILES_LIMIT,
+                    ),
+                    None => Vec::new(),
+                };
+            }
+            BrowseView::CleanableCaches => {
+                let base_path = self.current_path();
+                self.flat_entries = match self.current_dir() {
+                    Some(dir) => collect_cleanable_caches(
+                        dir,
+                        &self.nav_stack,
+                        &base_path,
+                        self.size_mode,
+                        self.sort_order,
+                    ),
+                    None => Vec::new(),
+                };
+            }
+        }
+        self.clamp_cursor();
+    }
+
+    fn locate_selected_flat_entry(&mut self) {
+        let rows = self.visible_rows();
+        let Some(VisibleRow::Flat { flat_index, .. }) = rows.get(self.current_cursor()).cloned()
+        else {
+            return;
+        };
+        let Some(entry) = self.flat_entries.get(flat_index) else {
+            return;
+        };
+        if entry.tree_path.is_empty() {
+            return;
+        }
+
+        let parent_stack = entry.tree_path[..entry.tree_path.len() - 1].to_vec();
+        let target_child_idx = entry.tree_path[entry.tree_path.len() - 1];
+        let Some(target_name) = self
+            .root
+            .as_ref()
+            .and_then(|root| root.resolve_node(&parent_stack))
+            .and_then(|dir| dir.children.get(target_child_idx))
+            .map(|child| child.name.to_os_string())
+        else {
+            return;
+        };
+
+        self.view = BrowseView::Dir;
+        self.flat_entries.clear();
+        self.flat_cursor = 0;
+        self.selected.clear();
+        self.filter = None;
+        self.filter_editing = false;
+
+        self.nav_stack = parent_stack.clone();
+        let mut new_cursors = Vec::with_capacity(parent_stack.len() + 1);
+        for (depth, &idx) in parent_stack.iter().enumerate() {
+            new_cursors.push(idx + usize::from(depth > 0));
+        }
+        new_cursors.push(0);
+        self.cursor_stack = new_cursors;
+
+        self.resort_current_dir();
+        let dir_rows = self.visible_rows();
+        if let Some(dir) = self.current_dir() {
+            if let Some(row_pos) = dir_rows.iter().position(|row| match row {
+                VisibleRow::Child { child_index, .. } => dir
+                    .children
+                    .get(*child_index)
+                    .is_some_and(|c| c.name.as_ref() == target_name.as_os_str()),
+                _ => false,
+            }) {
+                self.set_current_cursor(row_pos);
+            }
+        }
+        self.clamp_cursor();
+    }
+
+    fn yank_paths(&mut self) {
+        let (paths, is_current_dir_fallback) = match self.view {
+            BrowseView::Dir => {
+                let parent_path = self.current_path();
+                if !self.selected.is_empty() {
+                    let Some(dir) = self.current_dir() else {
+                        return;
+                    };
+                    let mut indices: Vec<usize> = self.selected.iter().copied().collect();
+                    indices.sort_unstable();
+                    indices.retain(|&idx| idx < dir.children.len());
+                    let list = indices
+                        .into_iter()
+                        .map(|idx| parent_path.join(&*dir.children[idx].name))
+                        .collect();
+                    (list, false)
+                } else {
+                    let rows = self.visible_rows();
+                    match rows.get(self.current_cursor()) {
+                        Some(VisibleRow::Child { child_index, .. }) => {
+                            let Some(child) = self
+                                .current_dir()
+                                .and_then(|d| d.children.get(*child_index))
+                            else {
+                                return;
+                            };
+                            (vec![parent_path.join(&*child.name)], false)
+                        }
+                        Some(VisibleRow::ParentDir) | None => (vec![parent_path], true),
+                        Some(VisibleRow::Flat { .. }) => return,
+                    }
+                }
+            }
+            BrowseView::TopFiles | BrowseView::CleanableCaches => {
+                if !self.selected.is_empty() {
+                    let mut indices: Vec<usize> = self.selected.iter().copied().collect();
+                    indices.sort_unstable();
+                    indices.retain(|&idx| idx < self.flat_entries.len());
+                    let list = indices
+                        .into_iter()
+                        .map(|idx| self.flat_entries[idx].full_path.clone())
+                        .collect();
+                    (list, false)
+                } else {
+                    let rows = self.visible_rows();
+                    match rows.get(self.current_cursor()) {
+                        Some(VisibleRow::Flat { flat_index, .. }) => {
+                            let Some(entry) = self.flat_entries.get(*flat_index) else {
+                                return;
+                            };
+                            (vec![entry.full_path.clone()], false)
+                        }
+                        _ => {
+                            self.set_warning_toast("Nothing selected to copy");
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        if paths.is_empty() {
+            self.set_warning_toast("Nothing selected to copy");
+            return;
+        }
+
+        self.copy_paths_to_clipboard(&paths, is_current_dir_fallback);
+    }
+
+    fn copy_paths_to_clipboard(&mut self, paths: &[PathBuf], is_current_dir_fallback: bool) {
+        let payload = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        #[cfg(test)]
+        let copy_res: Result<(), String> = {
+            self.last_copied = Some(payload);
+            Ok(())
+        };
+
+        #[cfg(not(test))]
+        let copy_res = crate::clipboard::copy_text(&payload);
+
+        match copy_res {
+            Ok(()) => {
+                if paths.len() > 1 {
+                    self.set_toast(format!("Copied {} paths to clipboard", paths.len()));
+                } else if is_current_dir_fallback {
+                    self.set_toast(format!(
+                        "Copied directory path: {}",
+                        paths[0].to_string_lossy()
+                    ));
+                } else {
+                    self.set_toast(format!("Copied path: {}", paths[0].to_string_lossy()));
+                }
+            }
+            Err(err) => {
+                self.set_warning_toast(err);
+            }
         }
     }
 
     fn gather_delete_targets(&self) -> Vec<DeleteTarget> {
-        let Some(dir) = self.current_dir() else {
-            return Vec::new();
-        };
-        let parent_path = self.current_path();
+        match self.view {
+            BrowseView::Dir => {
+                let Some(dir) = self.current_dir() else {
+                    return Vec::new();
+                };
+                let parent_path = self.current_path();
 
-        let mut indices: Vec<usize> = if !self.selected.is_empty() {
-            let mut list: Vec<usize> = self.selected.iter().copied().collect();
-            list.sort_unstable();
-            list
-        } else {
-            let rows = self.visible_rows();
-            match rows.get(self.current_cursor()) {
-                Some(VisibleRow::Child { child_index, .. }) => vec![*child_index],
-                _ => return Vec::new(),
+                let mut indices: Vec<usize> = if !self.selected.is_empty() {
+                    let mut list: Vec<usize> = self.selected.iter().copied().collect();
+                    list.sort_unstable();
+                    list
+                } else {
+                    let rows = self.visible_rows();
+                    match rows.get(self.current_cursor()) {
+                        Some(VisibleRow::Child { child_index, .. }) => vec![*child_index],
+                        _ => return Vec::new(),
+                    }
+                };
+
+                indices.retain(|&idx| idx < dir.children.len());
+                indices
+                    .into_iter()
+                    .map(|idx| {
+                        let child = &dir.children[idx];
+                        let mut tree_path = Vec::with_capacity(self.nav_stack.len() + 1);
+                        tree_path.extend_from_slice(&self.nav_stack);
+                        tree_path.push(idx);
+                        DeleteTarget {
+                            tree_path,
+                            name: child.name.to_os_string(),
+                            path: parent_path.join(&*child.name),
+                            disk_size: child.disk_size,
+                            apparent_size: child.apparent_size,
+                        }
+                    })
+                    .collect()
             }
-        };
+            BrowseView::TopFiles | BrowseView::CleanableCaches => {
+                let mut indices: Vec<usize> = if !self.selected.is_empty() {
+                    let mut list: Vec<usize> = self.selected.iter().copied().collect();
+                    list.sort_unstable();
+                    list
+                } else {
+                    let rows = self.visible_rows();
+                    match rows.get(self.current_cursor()) {
+                        Some(VisibleRow::Flat { flat_index, .. }) => vec![*flat_index],
+                        _ => return Vec::new(),
+                    }
+                };
 
-        indices.retain(|&idx| idx < dir.children.len());
-        indices
-            .into_iter()
-            .map(|idx| {
-                let child = &dir.children[idx];
-                DeleteTarget {
-                    child_index: idx,
-                    name: child.name.to_os_string(),
-                    path: parent_path.join(&*child.name),
-                    disk_size: child.disk_size,
-                    apparent_size: child.apparent_size,
-                }
-            })
-            .collect()
+                indices.retain(|&idx| idx < self.flat_entries.len());
+                indices
+                    .into_iter()
+                    .map(|idx| {
+                        let entry = &self.flat_entries[idx];
+                        DeleteTarget {
+                            tree_path: entry.tree_path.clone(),
+                            name: entry.name.clone(),
+                            path: entry.full_path.clone(),
+                            disk_size: entry.disk_size,
+                            apparent_size: entry.apparent_size,
+                        }
+                    })
+                    .collect()
+            }
+        }
     }
 
     fn prompt_delete(&mut self, mode: DeleteMode) {
@@ -788,8 +1174,19 @@ impl App {
     fn cycle_sort(&mut self) {
         self.sort_order = self.sort_order.next();
         self.selected.clear();
-        self.resort_current_dir();
-        self.clamp_cursor();
+        match self.view {
+            BrowseView::Dir => {
+                self.resort_current_dir();
+                self.clamp_cursor();
+            }
+            BrowseView::TopFiles => {
+                self.rebuild_flat_entries();
+            }
+            BrowseView::CleanableCaches => {
+                sort_flat_entries(&mut self.flat_entries, self.sort_order, self.size_mode);
+                self.clamp_cursor();
+            }
+        }
     }
 
     fn toggle_size_mode(&mut self) {
@@ -798,8 +1195,19 @@ impl App {
             SizeMode::Apparent => SizeMode::Disk,
         };
         self.selected.clear();
-        self.resort_current_dir();
-        self.clamp_cursor();
+        match self.view {
+            BrowseView::Dir => {
+                self.resort_current_dir();
+                self.clamp_cursor();
+            }
+            BrowseView::TopFiles => {
+                self.rebuild_flat_entries();
+            }
+            BrowseView::CleanableCaches => {
+                sort_flat_entries(&mut self.flat_entries, self.sort_order, self.size_mode);
+                self.clamp_cursor();
+            }
+        }
     }
 
     fn toggle_unit_mode(&mut self) {
@@ -830,36 +1238,65 @@ impl App {
 
     fn open_info_modal(&mut self) {
         let rows = self.visible_rows();
-        let Some(VisibleRow::Child { child_index, .. }) = rows.get(self.current_cursor()).cloned()
-        else {
+        let Some(row) = rows.get(self.current_cursor()).cloned() else {
             return;
         };
 
-        let Some(dir) = self.current_dir() else {
-            return;
-        };
-        let Some(child) = dir.children.get(child_index) else {
-            return;
-        };
+        let (name, full_path, kind, disk_size, apparent_size, total_items, flags, category) =
+            match row {
+                VisibleRow::Child { child_index, .. } => {
+                    let Some(dir) = self.current_dir() else {
+                        return;
+                    };
+                    let Some(child) = dir.children.get(child_index) else {
+                        return;
+                    };
+                    (
+                        child.display_name().into_owned(),
+                        self.current_path().join(&*child.name),
+                        child.kind,
+                        child.disk_size,
+                        child.apparent_size,
+                        child.total_items(),
+                        child.flags,
+                        None,
+                    )
+                }
+                VisibleRow::Flat { flat_index, .. } => {
+                    let Some(entry) = self.flat_entries.get(flat_index) else {
+                        return;
+                    };
+                    (
+                        entry.name.to_string_lossy().into_owned(),
+                        entry.full_path.clone(),
+                        entry.kind,
+                        entry.disk_size,
+                        entry.apparent_size,
+                        entry.total_items,
+                        entry.flags,
+                        entry.category,
+                    )
+                }
+                VisibleRow::ParentDir => return,
+            };
 
-        let full_path = self.current_path().join(&*child.name);
-        let kind_label = match child.kind {
+        let kind_label = match kind {
             NodeKind::Dir => "Directory",
             NodeKind::File => "File",
             NodeKind::Symlink => "Symlink",
             NodeKind::Other => "Special",
         };
         let mut flag_notes = Vec::new();
-        if child.flags.read_error {
+        if flags.read_error {
             flag_notes.push("unreadable (!)");
         }
-        if child.flags.partial_error {
+        if flags.partial_error {
             flag_notes.push("partial read error (.)");
         }
-        if child.flags.dataless {
+        if flags.dataless {
             flag_notes.push("cloud-only / dataless (C)");
         }
-        if child.flags.hardlink_dedup {
+        if flags.hardlink_dedup {
             flag_notes.push("hardlink deduplicated (H)");
         }
         let flags_text = if flag_notes.is_empty() {
@@ -868,31 +1305,42 @@ impl App {
             flag_notes.join(", ")
         };
 
-        let lines = vec![
-            ("Name".to_string(), child.display_name().into_owned()),
+        let mut lines = vec![
+            ("Name".to_string(), name),
             ("Path".to_string(), full_path.to_string_lossy().into_owned()),
             ("Type".to_string(), kind_label.to_string()),
+        ];
+        if let Some(cat) = category {
+            lines.push(("Category".to_string(), cat.to_string()));
+        }
+        lines.extend([
             (
                 "Disk usage".to_string(),
                 format!(
                     "{} ({} bytes)",
-                    format_size(child.disk_size, self.unit_mode),
-                    format_count(child.disk_size)
+                    format_size(disk_size, self.unit_mode),
+                    format_count(disk_size)
                 ),
             ),
             (
                 "Apparent size".to_string(),
                 format!(
                     "{} ({} bytes)",
-                    format_size(child.apparent_size, self.unit_mode),
-                    format_count(child.apparent_size)
+                    format_size(apparent_size, self.unit_mode),
+                    format_count(apparent_size)
                 ),
             ),
-            ("Items".to_string(), format_count(child.total_items())),
-            ("Flags".to_string(), flags_text),
-        ];
+            ("Items".to_string(), format_count(total_items)),
+        ]);
+        if let Some(modified) = inspect_modified_label(&full_path) {
+            lines.push(("Modified".to_string(), modified));
+        }
+        lines.push(("Flags".to_string(), flags_text));
 
-        self.modal = Some(Modal::Info { lines });
+        self.modal = Some(Modal::Info {
+            lines,
+            path: full_path,
+        });
     }
 }
 
@@ -1014,5 +1462,167 @@ mod tests {
         let rows = app.visible_rows();
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows[0], VisibleRow::Child { child_index: 1, .. }));
+    }
+
+    #[test]
+    fn yank_copies_focused_marked_and_info_modal_paths() {
+        let root_path = PathBuf::from("/tmp/root");
+        let folder_path = root_path.join("folder");
+        let alpha_path = root_path.join("alpha.bin");
+
+        let mut app = App::new_browsing(sample_tree(), root_path, SizeMode::Disk, UnitMode::Binary);
+
+        // Copy focused item ("folder")
+        app.handle_key(key(KeyCode::Char('y')), 10);
+        assert_eq!(
+            app.last_copied.as_deref(),
+            Some(folder_path.to_string_lossy().as_ref())
+        );
+        assert!(app.active_toast().is_some_and(|(msg, kind)| {
+            msg.contains(folder_path.to_string_lossy().as_ref()) && kind == ToastKind::Success
+        }));
+
+        // Mark both items and copy multi-selected paths newline-separated
+        app.handle_key(key(KeyCode::Char(' ')), 10);
+        app.handle_key(key(KeyCode::Char(' ')), 10);
+        app.handle_key(key(KeyCode::Char('y')), 10);
+        let expected_multi = format!("{}\n{}", folder_path.display(), alpha_path.display());
+        assert_eq!(app.last_copied.as_deref(), Some(expected_multi.as_str()));
+
+        // Open item details for "alpha.bin" and copy path with 'y'
+        app.selected.clear();
+        app.handle_key(key(KeyCode::Char('i')), 10);
+        assert!(matches!(app.modal, Some(Modal::Info { .. })));
+        app.handle_key(key(KeyCode::Char('y')), 10);
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.last_copied.as_deref(),
+            Some(alpha_path.to_string_lossy().as_ref())
+        );
+
+        // Enter "folder", focus "../", and verify 'y' falls back to current directory path
+        app.handle_key(key(KeyCode::Up), 10);
+        app.handle_key(key(KeyCode::Enter), 10);
+        app.handle_key(key(KeyCode::Char('y')), 10);
+        assert_eq!(
+            app.last_copied.as_deref(),
+            Some(folder_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn top_files_and_cleanable_caches_views_locate_and_delete_accurately() {
+        let cargo_toml = Node::new(
+            OsString::from("Cargo.toml"),
+            500,
+            500,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let big_artifact = Node::new(
+            OsString::from("app.bin"),
+            9000,
+            9000,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let target_dir = Node::new(
+            OsString::from("target"),
+            9000,
+            9000,
+            1,
+            NodeKind::Dir,
+            NodeFlags::default(),
+            vec![big_artifact],
+        );
+        let project = Node::new(
+            OsString::from("demo"),
+            9500,
+            9500,
+            3,
+            NodeKind::Dir,
+            NodeFlags::default(),
+            vec![target_dir, cargo_toml],
+        );
+        let top_file = Node::new(
+            OsString::from("notes.txt"),
+            1000,
+            1000,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let root = Node::new(
+            OsString::from("root"),
+            10500,
+            10500,
+            5,
+            NodeKind::Dir,
+            NodeFlags::default(),
+            vec![project, top_file],
+        );
+
+        let mut app = App::new_browsing(
+            root,
+            PathBuf::from("/tmp/root"),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        );
+
+        // Toggle Top Files ('f'): largest file should be demo/target/app.bin
+        app.handle_key(key(KeyCode::Char('f')), 10);
+        assert_eq!(app.view, BrowseView::TopFiles);
+        assert_eq!(app.flat_entries.len(), 3);
+        assert_eq!(app.flat_entries[0].rel_path, "demo/target/app.bin");
+
+        // Pressing Enter locates app.bin inside demo/target/
+        app.handle_key(key(KeyCode::Enter), 10);
+        assert_eq!(app.view, BrowseView::Dir);
+        assert_eq!(app.nav_stack, vec![0, 0]);
+        assert_eq!(app.current_cursor(), 1); // row 0 is "../", row 1 is "app.bin"
+
+        // Return to root and open Cleanable Caches ('C')
+        app.handle_key(key(KeyCode::Backspace), 10);
+        app.handle_key(key(KeyCode::Backspace), 10);
+        assert!(app.nav_stack.is_empty());
+
+        app.handle_key(key(KeyCode::Char('C')), 10);
+        assert_eq!(app.view, BrowseView::CleanableCaches);
+        assert_eq!(app.flat_entries.len(), 1);
+        assert_eq!(app.flat_entries[0].rel_path, "demo/target/");
+
+        // Copy cache path in Cleanable Caches view
+        let expected_cache_path = PathBuf::from("/tmp/root").join("demo").join("target");
+        app.handle_key(key(KeyCode::Char('y')), 10);
+        assert_eq!(
+            app.last_copied.as_deref(),
+            Some(expected_cache_path.to_string_lossy().as_ref())
+        );
+
+        // Verify delete targets gather the cache's tree_path accurately
+        let targets = app.gather_delete_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].tree_path, vec![0, 0]);
+        assert_eq!(targets[0].path, expected_cache_path);
+
+        // Apply simulated delete outcome and verify tree + flat view update cleanly
+        app.apply_delete_outcome(DeleteOutcome {
+            succeeded_tree_paths: vec![vec![0, 0]],
+            succeeded_disk_bytes: 9000,
+            succeeded_apparent_bytes: 9000,
+            failures: Vec::new(),
+            mode: DeleteMode::Trash,
+        });
+        assert!(app.flat_entries.is_empty());
+        assert_eq!(app.root.as_ref().unwrap().disk_size, 1500);
+
+        // Esc exits flat view back to Dir view
+        app.handle_key(key(KeyCode::Esc), 10);
+        assert_eq!(app.view, BrowseView::Dir);
     }
 }
