@@ -9,8 +9,44 @@ use std::time::{Duration, Instant};
 /// Maximum raw byte length encoded into a single terminal OSC 52 sequence (~100 KB base64).
 pub const MAX_OSC52_BYTES: usize = 74_994;
 
+const DCS_CHUNK_BYTES: usize = 76;
+
 #[cfg(any(unix, target_os = "windows"))]
 const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Detects whether the process is running inside `tmux` (`TMUX`) or `GNU screen` (`STY`).
+pub fn detect_multiplexer_env_with<F: Fn(&str) -> Option<String>>(env_get: F) -> (bool, bool) {
+    let in_tmux = env_get("TMUX").is_some_and(|v| !v.trim().is_empty());
+    let in_screen = env_get("STY").is_some_and(|v| !v.trim().is_empty());
+    (in_tmux, in_screen)
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn detect_multiplexer_env() -> (bool, bool) {
+    detect_multiplexer_env_with(|key| {
+        std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+    })
+}
+
+fn chunk_str_max_bytes(s: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < s.len() {
+        let mut end = (start + max_bytes).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = s[start..]
+                .char_indices()
+                .nth(1)
+                .map_or(s.len(), |(idx, _)| start + idx);
+        }
+        chunks.push(&s[start..end]);
+        start = end;
+    }
+    chunks
+}
 
 /// Encodes arbitrary bytes using standard RFC 4648 base64.
 pub fn encode_base64(input: &[u8]) -> String {
@@ -48,13 +84,50 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// Builds a terminal OSC 52 clipboard escape sequence for `text`.
+/// Builds a terminal OSC 52 clipboard escape sequence for `text` without multiplexer wrapping.
+#[allow(dead_code)]
 pub fn build_osc52_sequence(text: &str) -> Option<String> {
+    build_osc52_sequence_for_mux(text, false, false)
+}
+
+/// Builds a terminal OSC 52 clipboard sequence, wrapping in chunked DCS passthrough frames
+/// when running inside `tmux` or `GNU screen`.
+pub fn build_osc52_sequence_for_mux(text: &str, in_tmux: bool, in_screen: bool) -> Option<String> {
     if text.is_empty() || text.len() > MAX_OSC52_BYTES {
         return None;
     }
     let b64 = encode_base64(text.as_bytes());
-    Some(format!("\x1b]52;c;{b64}\x07"))
+    let osc = format!("\x1b]52;c;{b64}\x07");
+    if in_tmux {
+        let chunks = chunk_str_max_bytes(&osc, DCS_CHUNK_BYTES);
+        let mut out = String::with_capacity(osc.len() + chunks.len() * 12);
+        for chunk in chunks {
+            out.push_str("\x1bPtmux;");
+            for ch in chunk.chars() {
+                if ch == '\x1b' {
+                    out.push_str("\x1b\x1b");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push_str("\x1b\\");
+        }
+        if osc.len() <= DCS_CHUNK_BYTES {
+            out.push_str(&osc);
+        }
+        Some(out)
+    } else if in_screen {
+        let chunks = chunk_str_max_bytes(&osc, DCS_CHUNK_BYTES);
+        let mut out = String::with_capacity(osc.len() + chunks.len() * 4);
+        for chunk in chunks {
+            out.push_str("\x1bP");
+            out.push_str(chunk);
+            out.push_str("\x1b\\");
+        }
+        Some(out)
+    } else {
+        Some(osc)
+    }
 }
 
 /// Encodes `text` as UTF-16LE prefixed with a BOM so Windows/WSL `clip.exe` preserves Unicode paths.
@@ -158,17 +231,30 @@ fn try_native_clipboard(text: &str) -> bool {
     }
 }
 
+#[cfg(unix)]
+#[cfg_attr(test, allow(dead_code))]
+fn try_tmux_clipboard(text: &str) -> bool {
+    run_clipboard_cmd("tmux", &["load-buffer", "-w", "-"], text.as_bytes())
+}
+
 /// Copies `text` to the system clipboard and, when connected to a terminal, emits OSC 52
-/// so remote SSH sessions also update the client clipboard.
+/// (with tmux/screen DCS passthrough when nested) so remote SSH sessions also update
+/// the client clipboard.
 #[cfg_attr(test, allow(dead_code))]
 pub fn copy_text(text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Err("Nothing to copy".to_string());
     }
 
+    let (in_tmux, in_screen) = detect_multiplexer_env();
+    #[cfg(unix)]
+    let tmux_ok = in_tmux && try_tmux_clipboard(text);
+    #[cfg(not(unix))]
+    let tmux_ok = false;
+
     let native_ok = try_native_clipboard(text);
     let osc_ok = if io::stdout().is_terminal() {
-        if let Some(seq) = build_osc52_sequence(text) {
+        if let Some(seq) = build_osc52_sequence_for_mux(text, in_tmux, in_screen) {
             let mut out = io::stdout();
             out.write_all(seq.as_bytes())
                 .and_then(|()| out.flush())
@@ -180,7 +266,7 @@ pub fn copy_text(text: &str) -> Result<(), String> {
         false
     };
 
-    if native_ok || osc_ok {
+    if native_ok || tmux_ok || osc_ok {
         Ok(())
     } else {
         Err("Clipboard unavailable in this environment".to_string())
@@ -220,6 +306,69 @@ mod tests {
     fn encodes_utf16le_with_bom_for_unicode_paths() {
         let bytes = encode_utf16le_with_bom("A中");
         assert_eq!(bytes, vec![0xFF, 0xFE, b'A', 0x00, 0x2D, 0x4E]);
+    }
+
+    #[test]
+    fn detects_tmux_and_screen_environments() {
+        assert_eq!(detect_multiplexer_env_with(|_| None), (false, false));
+        assert_eq!(
+            detect_multiplexer_env_with(|k| match k {
+                "TMUX" => Some("  ".to_string()),
+                "STY" => Some(String::new()),
+                _ => None,
+            }),
+            (false, false)
+        );
+        assert_eq!(
+            detect_multiplexer_env_with(|k| (k == "TMUX").then(|| "/tmp/tmux-1000,1,0".to_string())),
+            (true, false)
+        );
+        assert_eq!(
+            detect_multiplexer_env_with(|k| (k == "STY").then(|| "1234.pts-0.host".to_string())),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn wraps_osc52_for_tmux_and_screen_with_76_byte_dcs_chunks() {
+        let short = "/tmp/a.txt";
+        let short_b64 = encode_base64(short.as_bytes());
+        let tmux_short = build_osc52_sequence_for_mux(short, true, false).expect("tmux short");
+        assert_eq!(
+            tmux_short,
+            format!("\x1bPtmux;\x1b\x1b]52;c;{short_b64}\x07\x1b\\\x1b]52;c;{short_b64}\x07")
+        );
+
+        let long_path = format!("/tmp/{}.bin", "segment/".repeat(200));
+        let expected_osc = format!("\x1b]52;c;{}\x07", encode_base64(long_path.as_bytes()));
+
+        let tmux_long = build_osc52_sequence_for_mux(&long_path, true, false).expect("tmux long");
+        assert!(tmux_long.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+        let mut unwrapped_tmux = String::new();
+        let mut rest = tmux_long.as_str();
+        while !rest.is_empty() {
+            let body = rest
+                .strip_prefix("\x1bPtmux;")
+                .expect("tmux DCS frame prefix");
+            let end = body.find("\x1b\\").expect("tmux DCS frame ST terminator");
+            unwrapped_tmux.push_str(&body[..end].replace("\x1b\x1b", "\x1b"));
+            rest = &body[end + 2..];
+        }
+        assert_eq!(unwrapped_tmux, expected_osc);
+
+        let screen_long =
+            build_osc52_sequence_for_mux(&long_path, false, true).expect("screen long");
+        assert!(screen_long.starts_with("\x1bP\x1b]52;c;"));
+        let mut unwrapped_screen = String::new();
+        let mut rest = screen_long.as_str();
+        while !rest.is_empty() {
+            let body = rest.strip_prefix("\x1bP").expect("screen DCS frame prefix");
+            let end = body.find("\x1b\\").expect("screen DCS frame ST terminator");
+            assert!(end <= DCS_CHUNK_BYTES);
+            unwrapped_screen.push_str(&body[..end]);
+            rest = &body[end + 2..];
+        }
+        assert_eq!(unwrapped_screen, expected_osc);
     }
 
     #[cfg(unix)]
