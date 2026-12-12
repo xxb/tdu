@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/xxb/tdu/compare/v0.3.0...v0.3.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* support OSC 52 clipboard passthrough inside tmux and screen ([#20](https://github.com/xxb/tdu/issues/20)) ([84a7ac5](https://github.com/xxb/tdu/commit/84a7ac5af0554b21b7baf160fcd3b024b8604563))
+
 ## [0.3.0](https://github.com/xxb/tdu/compare/v0.2.0...v0.3.0) (2026-12-11)
 
 
