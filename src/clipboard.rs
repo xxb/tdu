@@ -99,19 +99,19 @@ pub fn build_osc52_sequence_for_mux(text: &str, in_tmux: bool, in_screen: bool) 
     let b64 = encode_base64(text.as_bytes());
     let osc = format!("\x1b]52;c;{b64}\x07");
     if in_tmux {
-        let chunks = chunk_str_max_bytes(&osc, DCS_CHUNK_BYTES);
-        let mut out = String::with_capacity(osc.len() + chunks.len() * 12);
-        for chunk in chunks {
-            out.push_str("\x1bPtmux;");
-            for ch in chunk.chars() {
-                if ch == '\x1b' {
-                    out.push_str("\x1b\x1b");
-                } else {
-                    out.push(ch);
-                }
+        // Keep the entire OSC inside a single tmux passthrough frame: tmux's
+        // `tty_cmd_rawstring` invalidates TTY state after each frame, which would
+        // emit cursor/attribute escapes between chunks and break an unfinished OSC.
+        let mut out = String::with_capacity(osc.len() + 16);
+        out.push_str("\x1bPtmux;");
+        for ch in osc.chars() {
+            if ch == '\x1b' {
+                out.push_str("\x1b\x1b");
+            } else {
+                out.push(ch);
             }
-            out.push_str("\x1b\\");
         }
+        out.push_str("\x1b\\");
         if osc.len() <= DCS_CHUNK_BYTES {
             out.push_str(&osc);
         }
@@ -344,17 +344,14 @@ mod tests {
 
         let tmux_long = build_osc52_sequence_for_mux(&long_path, true, false).expect("tmux long");
         assert!(tmux_long.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
-        let mut unwrapped_tmux = String::new();
-        let mut rest = tmux_long.as_str();
-        while !rest.is_empty() {
-            let body = rest
-                .strip_prefix("\x1bPtmux;")
-                .expect("tmux DCS frame prefix");
-            let end = body.find("\x1b\\").expect("tmux DCS frame ST terminator");
-            unwrapped_tmux.push_str(&body[..end].replace("\x1b\x1b", "\x1b"));
-            rest = &body[end + 2..];
-        }
-        assert_eq!(unwrapped_tmux, expected_osc);
+        assert!(tmux_long.ends_with("\x07\x1b\\"));
+        // Verify tmux emits a single passthrough frame so tmux cannot inject TTY resets mid-OSC.
+        assert_eq!(tmux_long.matches("\x1bPtmux;").count(), 1);
+        let body = tmux_long
+            .strip_prefix("\x1bPtmux;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .expect("single tmux DCS frame");
+        assert_eq!(body.replace("\x1b\x1b", "\x1b"), expected_osc);
 
         let screen_long =
             build_osc52_sequence_for_mux(&long_path, false, true).expect("screen long");
