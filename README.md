@@ -50,7 +50,7 @@ cargo install --path .
   - Deduplicates hardlinks by `(dev, ino)` so shared files are counted only once.
   - Never traverses symlinks during scanning or deletion.
   - Stays on a single filesystem by default (and skips redundant macOS APFS `/System/Volumes/Data` firmlink double-counting when scanning `/`).
-- **Clean, adaptive TUI**: Theme-neutral colors that work on dark, light, and high-contrast terminals, width-adaptive shortcut hints, live `/` filtering, multi-select (`Space`), one-key path copying (`y`, local clipboard + OSC 52 over SSH), flat Top Files (`f`) and Cleanable Caches (`C`) discovery views, in-place directory rescanning (`r`), and a non-interactive `-n` mode for scripts.
+- **Clean, adaptive TUI**: Theme-neutral colors that work on dark, light, and high-contrast terminals, width-adaptive shortcut hints, live `/` filtering, multi-select (`Space`), one-key path copying (`y` / `Y` for absolute / relative paths, local clipboard + OSC 52 over SSH), flat Top Files (`f`) and Cleanable Caches (`C`) discovery views, in-place directory rescanning (`r`), and a non-interactive `-n` mode for scripts.
 - **Privacy by design**: Zero telemetry, zero network access, and no scan history persisted to disk.
 
 ## Usage
@@ -98,6 +98,7 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 | `PgUp` / `Ctrl-u`, `PgDn` / `Ctrl-d` | Scroll one page up / down |
 | `Space` | Toggle multi-select mark (`*`) on the focused entry |
 | `y` | Copy focused or marked absolute path(s) to clipboard (local + OSC 52 over SSH) |
+| `Y` | Copy focused or marked path(s) relative to scan root (local + OSC 52 over SSH) |
 | `f` | Toggle Top Files view (largest files across subdirectories) |
 | `C` | Toggle Cleanable Caches view (verified build & dependency cache directories) |
 | `d` | Move focused or marked item(s) to system Trash |
@@ -107,7 +108,7 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 | `a` | Toggle allocated disk usage vs apparent size |
 | `u` | Toggle binary IEC (`KiB`/`MiB`) vs decimal SI (`KB`/`MB`) units |
 | `c` | Toggle item count column |
-| `i` | Show detailed metadata & last-modified time for the focused entry (`y` copies absolute path) |
+| `i` | Show detailed metadata & last-modified time for the focused entry (`y` / `Y` copies absolute / relative path) |
 | `r` | Rescan the current directory in the background |
 | `?` | Open help overlay |
 | `q` / `Ctrl-c` | Close modal or quit |

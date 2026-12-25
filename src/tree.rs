@@ -206,6 +206,27 @@ impl Node {
         path
     }
 
+    /// Resolves the path relative to the scan root corresponding to `nav_stack`.
+    ///
+    /// Returns `"."` for the scan root directory itself, or the root entry's file name when
+    /// the scan target is a single non-directory entry.
+    pub fn resolve_relative_path(&self, nav_stack: &[usize]) -> PathBuf {
+        if nav_stack.is_empty() {
+            if !self.is_dir() && !self.name.is_empty() {
+                PathBuf::from(&*self.name)
+            } else {
+                PathBuf::from(".")
+            }
+        } else {
+            let rel = self.resolve_path(Path::new(""), nav_stack);
+            if rel.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                rel
+            }
+        }
+    }
+
     /// Removes `child_indices` from the node at `nav_stack` and updates all ancestor totals.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn remove_children(
@@ -890,5 +911,24 @@ mod tests {
             resolve_absolute_path(&dangling_link).expect("dangling leaf"),
             dangling_link
         );
+    }
+
+    #[test]
+    fn resolves_paths_relative_to_scan_root() {
+        let sub = dir_node(
+            "sub",
+            vec![file_node("a.bin", 100, 100), file_node("b.bin", 200, 200)],
+        );
+        let root = dir_node("root", vec![sub]);
+
+        assert_eq!(root.resolve_relative_path(&[]), Path::new("."));
+        assert_eq!(root.resolve_relative_path(&[0]), Path::new("sub"));
+        assert_eq!(
+            root.resolve_relative_path(&[0, 1]),
+            Path::new("sub").join("b.bin")
+        );
+
+        let file_root = file_node("notes.txt", 100, 100);
+        assert_eq!(file_root.resolve_relative_path(&[]), Path::new("notes.txt"));
     }
 }
