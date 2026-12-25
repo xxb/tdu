@@ -97,7 +97,7 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 | `g` / `Home`, `G` / `End` | Jump to top / bottom |
 | `PgUp` / `Ctrl-u`, `PgDn` / `Ctrl-d` | Scroll one page up / down |
 | `Space` | Toggle multi-select mark (`*`) on the focused entry |
-| `y` | Copy focused or marked path(s) to clipboard (local + OSC 52 over SSH) |
+| `y` | Copy focused or marked absolute path(s) to clipboard (local + OSC 52 over SSH) |
 | `f` | Toggle Top Files view (largest files across subdirectories) |
 | `C` | Toggle Cleanable Caches view (verified build & dependency cache directories) |
 | `d` | Move focused or marked item(s) to system Trash |
@@ -107,7 +107,7 @@ tdu --exclude node_modules --exclude '*.log' -t 8 /path/to/directory
 | `a` | Toggle allocated disk usage vs apparent size |
 | `u` | Toggle binary IEC (`KiB`/`MiB`) vs decimal SI (`KB`/`MB`) units |
 | `c` | Toggle item count column |
-| `i` | Show detailed metadata & last-modified time for the focused entry (`y` copies path) |
+| `i` | Show detailed metadata & last-modified time for the focused entry (`y` copies absolute path) |
 | `r` | Rescan the current directory in the background |
 | `?` | Open help overlay |
 | `q` / `Ctrl-c` | Close modal or quit |
