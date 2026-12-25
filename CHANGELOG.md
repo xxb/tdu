@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/xxb/tdu/compare/v0.3.1...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* add Y keybinding to copy relative paths ([#27](https://github.com/xxb/tdu/issues/27)) ([530111e](https://github.com/xxb/tdu/commit/530111e636374913613efdfa7f8521ce937e1b88)), closes [#26](https://github.com/xxb/tdu/issues/26)
+
+
+### Bug Fixes
+
+* copy absolute paths when yanking entries with y ([#24](https://github.com/xxb/tdu/issues/24)) ([467f34f](https://github.com/xxb/tdu/commit/467f34fd45e5f9bdba4917e5e5ea9b9ce70547ca))
+
 ## [0.3.1](https://github.com/xxb/tdu/compare/v0.3.0...v0.3.1) (2026-12-12)
 
 
