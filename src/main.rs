@@ -11,7 +11,7 @@ mod ui;
 use crate::app::App;
 use crate::cli::Cli;
 use crate::scanner::ScanConfig;
-use crate::tree::{resolve_absolute_path, SizeMode, UnitMode};
+use crate::tree::{SizeMode, UnitMode};
 use clap::Parser;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
@@ -39,8 +39,6 @@ fn run() -> Result<(), String> {
         return Err(format!("Path does not exist: '{}'", cli.path.display()));
     }
 
-    let root = resolve_absolute_path(&cli.path);
-
     let size_mode = if cli.apparent_size {
         SizeMode::Apparent
     } else {
@@ -53,7 +51,7 @@ fn run() -> Result<(), String> {
     };
 
     let scan_config = ScanConfig {
-        root,
+        root: cli.path.clone(),
         same_fs: cli.same_fs(),
         excludes,
         threads: cli.threads,
