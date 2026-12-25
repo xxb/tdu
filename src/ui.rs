@@ -657,9 +657,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
             session_parts.join("  |  ")
         } else {
             match app.view {
-                BrowseView::Dir => "Ready — y copies path, d moves safely to Trash".to_string(),
+                BrowseView::Dir => "Ready — y/Y copies abs/rel path, d moves to Trash".to_string(),
                 BrowseView::TopFiles => {
-                    "Top Files — Enter locates folder, y copies path, d moves to Trash".to_string()
+                    "Top Files — Enter locates, y/Y copies path, d moves to Trash".to_string()
                 }
                 BrowseView::CleanableCaches => {
                     "Cleanable Caches — Enter locates folder, Space marks, d moves to Trash"
@@ -1121,7 +1121,14 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" Copy path    ", Style::default().fg(Color::DarkGray)),
+                Span::styled(" Copy abs  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[Y]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" Copy rel  ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     "[Enter / i / Esc]",
                     Style::default()
@@ -1162,12 +1169,12 @@ fn render_modal(frame: &mut Frame<'_>, area: Rect, app: &App, modal: &Modal) {
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from("   Space             Toggle multi-select mark (*)"),
-                Line::from("   y                 Copy focused/marked path(s) (local + SSH)"),
+                Line::from("   y / Y             Copy absolute / relative path(s) (local + SSH)"),
                 Line::from("   d / D             Move to Trash / Permanent delete ('yes')"),
                 Line::from("   f                 Toggle Top Files view across subdirs"),
                 Line::from("   C                 Toggle Cleanable Caches view (build/deps)"),
                 Line::from("   /                 Live filter (Esc clears filter / exits view)"),
-                Line::from("   i                 Item details & modified time (y copies path)"),
+                Line::from("   i                 Item details & modified time (y/Y copies path)"),
                 Line::from("   r                 Rescan current directory"),
                 Line::from(""),
                 Line::from(Span::styled(
@@ -1324,9 +1331,30 @@ mod tests {
         let screen = render_to_string(&app, 80, 24);
         assert!(
             screen.contains("Navigation")
-                && screen.contains("Copy focused/marked path(s)")
+                && screen.contains("Copy absolute / relative path(s)")
                 && screen.contains("Flags: ! unreadable"),
             "help modal clipped on 80x24:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn renders_info_modal_with_abs_and_rel_copy_hints_on_80x24() {
+        let mut app = sample_app();
+        app.modal = Some(Modal::Info {
+            lines: vec![
+                ("Name".to_string(), "sample.bin".to_string()),
+                ("Path".to_string(), "/tmp/root/sample.bin".to_string()),
+            ],
+            path: PathBuf::from("/tmp/root/sample.bin"),
+            rel_path: PathBuf::from("sample.bin"),
+        });
+
+        let screen = render_to_string(&app, 80, 24);
+        assert!(
+            screen.contains("[y] Copy abs")
+                && screen.contains("[Y] Copy rel")
+                && screen.contains("[Enter / i / Esc] Close"),
+            "info modal shortcuts clipped on 80x24:\n{screen}"
         );
     }
 }

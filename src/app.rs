@@ -32,6 +32,13 @@ pub enum ToastKind {
     Warning,
 }
 
+/// Path format copied to the clipboard by `y` / `Y`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YankMode {
+    Absolute,
+    Relative,
+}
+
 /// Active top-level application screen.
 pub enum AppScreen {
     Scanning {
@@ -72,6 +79,7 @@ pub enum Modal {
     Info {
         lines: Vec<(String, String)>,
         path: PathBuf,
+        rel_path: PathBuf,
     },
     Help,
 }
@@ -550,7 +558,8 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => self.toggle_selection(),
-            KeyCode::Char('y') => self.yank_paths(),
+            KeyCode::Char('y') => self.yank_paths(YankMode::Absolute),
+            KeyCode::Char('Y') => self.yank_paths(YankMode::Relative),
             KeyCode::Char('f') => self.toggle_flat_view(BrowseView::TopFiles),
             KeyCode::Char('C') => self.toggle_flat_view(BrowseView::CleanableCaches),
             KeyCode::Char('d') => self.prompt_delete(DeleteMode::Trash),
@@ -728,13 +737,24 @@ impl App {
                     });
                 }
             },
-            Modal::Info { lines, path } => match key.code {
+            Modal::Info {
+                lines,
+                path,
+                rel_path,
+            } => match key.code {
                 KeyCode::Char('y') => {
-                    self.copy_paths_to_clipboard(&[path], false);
+                    self.copy_paths_to_clipboard(&[path], false, YankMode::Absolute);
+                }
+                KeyCode::Char('Y') => {
+                    self.copy_paths_to_clipboard(&[rel_path], false, YankMode::Relative);
                 }
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('i') => {}
                 _ => {
-                    self.modal = Some(Modal::Info { lines, path });
+                    self.modal = Some(Modal::Info {
+                        lines,
+                        path,
+                        rel_path,
+                    });
                 }
             },
             Modal::Help => {
@@ -942,11 +962,14 @@ impl App {
         self.clamp_cursor();
     }
 
-    fn yank_paths(&mut self) {
+    fn yank_paths(&mut self, mode: YankMode) {
         let (paths, is_current_dir_fallback) = match self.view {
             BrowseView::Dir => {
                 let parent_path = self.current_path();
                 if !self.selected.is_empty() {
+                    let Some(root) = self.root.as_ref() else {
+                        return;
+                    };
                     let Some(dir) = self.current_dir() else {
                         return;
                     };
@@ -955,40 +978,76 @@ impl App {
                     indices.retain(|&idx| idx < dir.children.len());
                     let list = indices
                         .into_iter()
-                        .map(|idx| parent_path.join(&*dir.children[idx].name))
+                        .map(|idx| match mode {
+                            YankMode::Absolute => parent_path.join(&*dir.children[idx].name),
+                            YankMode::Relative => {
+                                let mut tree_path = Vec::with_capacity(self.nav_stack.len() + 1);
+                                tree_path.extend_from_slice(&self.nav_stack);
+                                tree_path.push(idx);
+                                root.resolve_relative_path(&tree_path)
+                            }
+                        })
                         .collect();
                     (list, false)
                 } else {
                     let rows = self.visible_rows();
                     match rows.get(self.current_cursor()) {
                         Some(VisibleRow::Child { child_index, .. }) => {
+                            let Some(root) = self.root.as_ref() else {
+                                return;
+                            };
                             let Some(child) = self
                                 .current_dir()
                                 .and_then(|d| d.children.get(*child_index))
                             else {
                                 return;
                             };
-                            (vec![parent_path.join(&*child.name)], false)
+                            let target = match mode {
+                                YankMode::Absolute => parent_path.join(&*child.name),
+                                YankMode::Relative => {
+                                    let mut tree_path =
+                                        Vec::with_capacity(self.nav_stack.len() + 1);
+                                    tree_path.extend_from_slice(&self.nav_stack);
+                                    tree_path.push(*child_index);
+                                    root.resolve_relative_path(&tree_path)
+                                }
+                            };
+                            (vec![target], false)
                         }
                         Some(VisibleRow::ParentDir) | None => {
                             let is_dir_fallback = match self.current_dir() {
                                 Some(node) => node.is_dir(),
                                 None => true,
                             };
-                            (vec![parent_path], is_dir_fallback)
+                            let target = match mode {
+                                YankMode::Absolute => parent_path,
+                                YankMode::Relative => self.root.as_ref().map_or_else(
+                                    || PathBuf::from("."),
+                                    |root| root.resolve_relative_path(&self.nav_stack),
+                                ),
+                            };
+                            (vec![target], is_dir_fallback)
                         }
                         Some(VisibleRow::Flat { .. }) => return,
                     }
                 }
             }
             BrowseView::TopFiles | BrowseView::CleanableCaches => {
+                let Some(root) = self.root.as_ref() else {
+                    return;
+                };
                 if !self.selected.is_empty() {
                     let mut indices: Vec<usize> = self.selected.iter().copied().collect();
                     indices.sort_unstable();
                     indices.retain(|&idx| idx < self.flat_entries.len());
                     let list = indices
                         .into_iter()
-                        .map(|idx| self.flat_entries[idx].full_path.clone())
+                        .map(|idx| match mode {
+                            YankMode::Absolute => self.flat_entries[idx].full_path.clone(),
+                            YankMode::Relative => {
+                                root.resolve_relative_path(&self.flat_entries[idx].tree_path)
+                            }
+                        })
                         .collect();
                     (list, false)
                 } else {
@@ -998,7 +1057,11 @@ impl App {
                             let Some(entry) = self.flat_entries.get(*flat_index) else {
                                 return;
                             };
-                            (vec![entry.full_path.clone()], false)
+                            let target = match mode {
+                                YankMode::Absolute => entry.full_path.clone(),
+                                YankMode::Relative => root.resolve_relative_path(&entry.tree_path),
+                            };
+                            (vec![target], false)
                         }
                         _ => {
                             self.set_warning_toast("Nothing selected to copy");
@@ -1014,17 +1077,37 @@ impl App {
             return;
         }
 
-        self.copy_paths_to_clipboard(&paths, is_current_dir_fallback);
+        self.copy_paths_to_clipboard(&paths, is_current_dir_fallback, mode);
     }
 
-    fn copy_paths_to_clipboard(&mut self, paths: &[PathBuf], is_current_dir_fallback: bool) {
-        self.copy_paths_to_clipboard_with(paths, is_current_dir_fallback, resolve_absolute_path);
+    fn copy_paths_to_clipboard(
+        &mut self,
+        paths: &[PathBuf],
+        is_current_dir_fallback: bool,
+        mode: YankMode,
+    ) {
+        match mode {
+            YankMode::Absolute => {
+                self.copy_paths_to_clipboard_with(
+                    paths,
+                    is_current_dir_fallback,
+                    mode,
+                    resolve_absolute_path,
+                );
+            }
+            YankMode::Relative => {
+                self.copy_paths_to_clipboard_with(paths, is_current_dir_fallback, mode, |p| {
+                    Ok(p.to_path_buf())
+                });
+            }
+        }
     }
 
     fn copy_paths_to_clipboard_with<F>(
         &mut self,
         paths: &[PathBuf],
         is_current_dir_fallback: bool,
+        mode: YankMode,
         mut resolve: F,
     ) where
         F: FnMut(&Path) -> Result<PathBuf, String>,
@@ -1055,18 +1138,38 @@ impl App {
         let copy_res = crate::clipboard::copy_text(&payload);
 
         match copy_res {
-            Ok(()) => {
-                if resolved.len() > 1 {
-                    self.set_toast(format!("Copied {} paths to clipboard", resolved.len()));
-                } else if is_current_dir_fallback {
-                    self.set_toast(format!(
-                        "Copied directory path: {}",
-                        resolved[0].to_string_lossy()
-                    ));
-                } else {
-                    self.set_toast(format!("Copied path: {}", resolved[0].to_string_lossy()));
+            Ok(()) => match mode {
+                YankMode::Absolute => {
+                    if resolved.len() > 1 {
+                        self.set_toast(format!("Copied {} paths to clipboard", resolved.len()));
+                    } else if is_current_dir_fallback {
+                        self.set_toast(format!(
+                            "Copied directory path: {}",
+                            resolved[0].to_string_lossy()
+                        ));
+                    } else {
+                        self.set_toast(format!("Copied path: {}", resolved[0].to_string_lossy()));
+                    }
                 }
-            }
+                YankMode::Relative => {
+                    if resolved.len() > 1 {
+                        self.set_toast(format!(
+                            "Copied {} relative paths to clipboard",
+                            resolved.len()
+                        ));
+                    } else if is_current_dir_fallback {
+                        self.set_toast(format!(
+                            "Copied relative directory path: {}",
+                            resolved[0].to_string_lossy()
+                        ));
+                    } else {
+                        self.set_toast(format!(
+                            "Copied relative path: {}",
+                            resolved[0].to_string_lossy()
+                        ));
+                    }
+                }
+            },
             Err(err) => {
                 self.set_warning_toast(err);
             }
@@ -1271,43 +1374,65 @@ impl App {
             return;
         };
 
-        let (name, full_path, kind, disk_size, apparent_size, total_items, flags, category) =
-            match row {
-                VisibleRow::Child { child_index, .. } => {
-                    let Some(dir) = self.current_dir() else {
-                        return;
-                    };
-                    let Some(child) = dir.children.get(child_index) else {
-                        return;
-                    };
-                    (
-                        child.display_name().into_owned(),
-                        self.current_path().join(&*child.name),
-                        child.kind,
-                        child.disk_size,
-                        child.apparent_size,
-                        child.total_items(),
-                        child.flags,
-                        None,
-                    )
-                }
-                VisibleRow::Flat { flat_index, .. } => {
-                    let Some(entry) = self.flat_entries.get(flat_index) else {
-                        return;
-                    };
-                    (
-                        entry.name.to_string_lossy().into_owned(),
-                        entry.full_path.clone(),
-                        entry.kind,
-                        entry.disk_size,
-                        entry.apparent_size,
-                        entry.total_items,
-                        entry.flags,
-                        entry.category,
-                    )
-                }
-                VisibleRow::ParentDir => return,
-            };
+        let (
+            name,
+            full_path,
+            rel_path,
+            kind,
+            disk_size,
+            apparent_size,
+            total_items,
+            flags,
+            category,
+        ) = match row {
+            VisibleRow::Child { child_index, .. } => {
+                let Some(dir) = self.current_dir() else {
+                    return;
+                };
+                let Some(child) = dir.children.get(child_index) else {
+                    return;
+                };
+                let mut tree_path = Vec::with_capacity(self.nav_stack.len() + 1);
+                tree_path.extend_from_slice(&self.nav_stack);
+                tree_path.push(child_index);
+                let rel_path = self.root.as_ref().map_or_else(
+                    || PathBuf::from(&*child.name),
+                    |root| root.resolve_relative_path(&tree_path),
+                );
+                (
+                    child.display_name().into_owned(),
+                    self.current_path().join(&*child.name),
+                    rel_path,
+                    child.kind,
+                    child.disk_size,
+                    child.apparent_size,
+                    child.total_items(),
+                    child.flags,
+                    None,
+                )
+            }
+            VisibleRow::Flat { flat_index, .. } => {
+                let Some(entry) = self.flat_entries.get(flat_index) else {
+                    return;
+                };
+                let rel_path = self.root.as_ref().map_or_else(
+                    || PathBuf::from(&entry.name),
+                    |root| root.resolve_relative_path(&entry.tree_path),
+                );
+                (
+                    entry.name.to_string_lossy().into_owned(),
+                    entry.full_path.clone(),
+                    rel_path,
+                    entry.kind,
+                    entry.disk_size,
+                    entry.apparent_size,
+                    entry.total_items,
+                    entry.flags,
+                    entry.category,
+                )
+            }
+            VisibleRow::ParentDir => return,
+        };
 
         let kind_label = match kind {
             NodeKind::Dir => "Directory",
@@ -1374,6 +1499,7 @@ impl App {
         self.modal = Some(Modal::Info {
             lines,
             path: full_path,
+            rel_path,
         });
     }
 }
@@ -1768,7 +1894,7 @@ mod tests {
             app.handle_key(key(KeyCode::Down), 10);
             app.handle_key(key(KeyCode::Char('i')), 10);
             match &app.modal {
-                Some(Modal::Info { lines, path }) => {
+                Some(Modal::Info { lines, path, .. }) => {
                     assert_eq!(path, &expected_raw_cargo);
                     assert!(lines.iter().any(
                         |(k, v)| k == "Path" && v == expected_cargo.to_string_lossy().as_ref()
@@ -1842,7 +1968,7 @@ mod tests {
         );
         app.last_copied = Some("/existing/clipboard".to_string());
 
-        app.copy_paths_to_clipboard_with(&[PathBuf::from(".")], true, |_| {
+        app.copy_paths_to_clipboard_with(&[PathBuf::from(".")], true, YankMode::Absolute, |_| {
             Err("Cannot resolve absolute path for '.': cwd removed".to_string())
         });
 
@@ -2000,5 +2126,184 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn uppercase_y_copies_scan_root_relative_paths_across_all_views() {
+        let make_tree = || {
+            let cargo_toml = Node::new(
+                OsString::from("Cargo.toml"),
+                500,
+                500,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            let big_artifact = Node::new(
+                OsString::from("app.bin"),
+                9000,
+                9000,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            let target_dir = Node::new(
+                OsString::from("target"),
+                9000,
+                9000,
+                1,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![big_artifact],
+            );
+            let project = Node::new(
+                OsString::from("demo"),
+                9500,
+                9500,
+                3,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![target_dir, cargo_toml],
+            );
+            let top_file = Node::new(
+                OsString::from("notes.txt"),
+                1000,
+                1000,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            Node::new(
+                OsString::from("root"),
+                10500,
+                10500,
+                5,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![project, top_file],
+            )
+        };
+
+        let expected_cargo = Path::new("demo").join("Cargo.toml");
+        let expected_top_file = Path::new("demo").join("target").join("app.bin");
+        let expected_cache = Path::new("demo").join("target");
+
+        for root_path in [
+            std::env::temp_dir().join("tdu_rel_yank_root"),
+            PathBuf::from("."),
+        ] {
+            let mut app =
+                App::new_browsing(make_tree(), root_path, SizeMode::Disk, UnitMode::Binary);
+
+            // 1. Focused entry at root ("demo")
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert_eq!(app.last_copied.as_deref(), Some("demo"));
+            assert!(app.active_toast().is_some_and(|(msg, kind)| {
+                msg == "Copied relative path: demo" && kind == ToastKind::Success
+            }));
+
+            // 2. Multi-selected entries ("demo" + "notes.txt")
+            app.handle_key(key(KeyCode::Char(' ')), 10);
+            app.handle_key(key(KeyCode::Char(' ')), 10);
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert_eq!(app.last_copied.as_deref(), Some("demo\nnotes.txt"));
+            assert!(app.active_toast().is_some_and(|(msg, kind)| {
+                msg == "Copied 2 relative paths to clipboard" && kind == ToastKind::Success
+            }));
+
+            // 3. Inside "demo", focus "../" -> copies "demo" as relative directory path
+            app.selected.clear();
+            app.handle_key(key(KeyCode::Home), 10);
+            app.handle_key(key(KeyCode::Enter), 10);
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert_eq!(app.last_copied.as_deref(), Some("demo"));
+            assert!(app.active_toast().is_some_and(|(msg, kind)| {
+                msg == "Copied relative directory path: demo" && kind == ToastKind::Success
+            }));
+
+            // 4. Inside "demo", open Info modal ('i') on "Cargo.toml" and copy with 'Y'
+            app.handle_key(key(KeyCode::Down), 10);
+            app.handle_key(key(KeyCode::Down), 10);
+            app.handle_key(key(KeyCode::Char('i')), 10);
+            assert!(matches!(app.modal, Some(Modal::Info { .. })));
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert!(app.modal.is_none());
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_cargo.to_string_lossy().as_ref())
+            );
+
+            // 5. Open Top Files ('f') while still inside "demo" — relative path stays anchored to scan root
+            app.handle_key(key(KeyCode::Char('f')), 10);
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_top_file.to_string_lossy().as_ref())
+            );
+
+            // Info modal opened from flat view also copies scan-root-relative path on 'Y'
+            app.handle_key(key(KeyCode::Char('i')), 10);
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert!(app.modal.is_none());
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_top_file.to_string_lossy().as_ref())
+            );
+
+            // 6. Cleanable Caches ('C') copies cache directory without trailing slash
+            app.handle_key(key(KeyCode::Char('C')), 10);
+            app.handle_key(key(KeyCode::Char('Y')), 10);
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_cache.to_string_lossy().as_ref())
+            );
+        }
+
+        // 7. Empty scan root directory -> "."
+        let empty_root = Node::new(
+            OsString::from("empty"),
+            0,
+            0,
+            0,
+            NodeKind::Dir,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let mut empty_app = App::new_browsing(
+            empty_root,
+            PathBuf::from("."),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        );
+        empty_app.handle_key(key(KeyCode::Char('Y')), 10);
+        assert_eq!(empty_app.last_copied.as_deref(), Some("."));
+        assert!(empty_app.active_toast().is_some_and(|(msg, kind)| {
+            msg == "Copied relative directory path: ." && kind == ToastKind::Success
+        }));
+
+        // 8. Single-file scan root -> file name ("notes.txt")
+        let file_root = Node::new(
+            OsString::from("notes.txt"),
+            1000,
+            1000,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let mut file_app = App::new_browsing(
+            file_root,
+            PathBuf::from("./notes.txt"),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        );
+        file_app.handle_key(key(KeyCode::Char('Y')), 10);
+        assert_eq!(file_app.last_copied.as_deref(), Some("notes.txt"));
+        assert!(file_app.active_toast().is_some_and(|(msg, kind)| {
+            msg == "Copied relative path: notes.txt" && kind == ToastKind::Success
+        }));
     }
 }
