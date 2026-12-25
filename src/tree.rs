@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Classification of a scanned filesystem entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +423,128 @@ pub fn format_count(count: u64) -> String {
     out.chars().rev().collect()
 }
 
+/// Resolves `path` to a clean, normalized absolute `PathBuf` without `.` or `..` segments.
+///
+/// - Relative paths (and empty paths treated as `.`) are anchored against the current working
+///   directory via `std::path::absolute`.
+/// - Does not dereference a symlink at the target path itself, preserving symlink entries and
+///   dangling symlinks without adding Windows `\\?\` verbatim prefixes.
+/// - On Unix, if the path contains `..`, resolves the prefix up through the last `..` via the
+///   filesystem so `symlink/..` matches OS traversal.
+/// - Returns `Err` if the working directory or any `..` prefix cannot be resolved to a clean
+///   absolute path.
+pub fn resolve_absolute_path(path: &Path) -> Result<PathBuf, String> {
+    resolve_absolute_path_with(path, |p| std::path::absolute(p))
+}
+
+fn resolve_absolute_path_with<F>(path: &Path, make_absolute: F) -> Result<PathBuf, String>
+where
+    F: FnOnce(&Path) -> std::io::Result<PathBuf>,
+{
+    let input = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+
+    let anchored = make_absolute(input).map_err(|err| {
+        format!(
+            "Cannot resolve absolute path for '{}': {err}",
+            input.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    let normalized = {
+        let comps: Vec<Component<'_>> = anchored.components().collect();
+        if let Some(last_parent_idx) = comps
+            .iter()
+            .rposition(|c| matches!(c, Component::ParentDir))
+        {
+            let mut prefix = PathBuf::new();
+            for c in &comps[..=last_parent_idx] {
+                prefix.push(c.as_os_str());
+            }
+            let mut canon = std::fs::canonicalize(&prefix).map_err(|err| {
+                format!(
+                    "Cannot resolve absolute path for '{}': {err}",
+                    input.display()
+                )
+            })?;
+            for c in &comps[last_parent_idx + 1..] {
+                if let Component::Normal(part) = c {
+                    canon.push(part);
+                }
+            }
+            canon
+        } else {
+            lexical_normalize(&anchored)
+        }
+    };
+
+    #[cfg(not(unix))]
+    let normalized = lexical_normalize(&anchored);
+
+    if !normalized.is_absolute()
+        || normalized
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return Err(format!(
+            "Cannot resolve absolute path for '{}'",
+            input.display()
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut prefix: Option<OsString> = None;
+    let mut has_root = false;
+    let mut stack: Vec<OsString> = Vec::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_os_string());
+                has_root = false;
+                stack.clear();
+            }
+            Component::RootDir => {
+                has_root = true;
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.last().is_some_and(|last| last != "..") {
+                    stack.pop();
+                } else if !has_root {
+                    stack.push(OsString::from(".."));
+                }
+            }
+            Component::Normal(part) => {
+                stack.push(part.to_os_string());
+            }
+        }
+    }
+
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if has_root {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for part in stack {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +742,153 @@ mod tests {
             }
             .badge(),
             "!"
+        );
+    }
+
+    #[test]
+    fn resolves_relative_and_dot_segments() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard {
+            path: PathBuf,
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base_parent = std::env::temp_dir().join(format!(
+            "tdu_rel_path_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let cwd = base_parent.join("app");
+        let sub = cwd.join("sub");
+        let sibling = base_parent.join("sibling");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+        std::fs::create_dir_all(&sibling).expect("create sibling dir");
+        let _guard = TempDirGuard {
+            path: base_parent.clone(),
+        };
+
+        let anchor = |p: &Path| {
+            if p.is_absolute() {
+                Ok(p.to_path_buf())
+            } else {
+                Ok(cwd.join(p))
+            }
+        };
+
+        assert_eq!(
+            resolve_absolute_path_with(Path::new("."), anchor).expect("dot"),
+            cwd
+        );
+        assert_eq!(
+            resolve_absolute_path_with(Path::new(""), anchor).expect("empty"),
+            cwd
+        );
+        assert_eq!(
+            resolve_absolute_path_with(Path::new("./src/./main.rs"), anchor).expect("curdir"),
+            cwd.join("src").join("main.rs")
+        );
+
+        #[cfg(unix)]
+        let expected_parent = std::fs::canonicalize(&base_parent).expect("canonicalize parent");
+        #[cfg(not(unix))]
+        let expected_parent = base_parent.clone();
+
+        assert_eq!(
+            resolve_absolute_path_with(Path::new("../sibling/file.txt"), anchor).expect("parent"),
+            expected_parent.join("sibling").join("file.txt")
+        );
+        assert_eq!(
+            resolve_absolute_path_with(&cwd.join("sub").join("..").join("file.txt"), anchor)
+                .expect("nested parent"),
+            expected_parent.join("app").join("file.txt")
+        );
+    }
+
+    #[test]
+    fn returns_err_when_anchoring_fails_or_remains_relative() {
+        assert!(resolve_absolute_path_with(Path::new("."), |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cwd removed",
+            ))
+        })
+        .is_err());
+
+        assert!(resolve_absolute_path_with(Path::new("foo"), |_| {
+            Ok(PathBuf::from("relative/foo"))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn resolves_current_dir_dot_to_clean_absolute_path() {
+        let abs = resolve_absolute_path(Path::new(".")).expect("resolve dot");
+        assert!(abs.is_absolute(), "expected absolute path, got {abs:?}");
+        assert!(
+            !abs.components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir)),
+            "expected no . or .. components, got {abs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_parent_after_symlink_while_preserving_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard {
+            path: PathBuf,
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "tdu_abs_path_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let real_parent = root.join("real").join("parent");
+        let real_sub = real_parent.join("sub");
+        std::fs::create_dir_all(&real_sub).expect("create test dirs");
+        let _guard = TempDirGuard { path: root.clone() };
+
+        let alias = root.join("alias");
+        symlink(&real_sub, &alias).expect("create dir symlink");
+
+        let dangling_link = real_parent.join("dangling_link");
+        symlink(Path::new("/nonexistent_target_xyz"), &dangling_link)
+            .expect("create dangling symlink");
+
+        let expected_parent = std::fs::canonicalize(&real_parent).expect("canonicalize parent");
+        assert_eq!(
+            resolve_absolute_path(&alias.join("..")).expect("symlink parent"),
+            expected_parent
+        );
+        assert_eq!(
+            resolve_absolute_path(&alias.join("..").join("dangling_link"))
+                .expect("symlink parent with dangling leaf"),
+            expected_parent.join("dangling_link")
+        );
+        assert_eq!(
+            resolve_absolute_path(&dangling_link).expect("dangling leaf"),
+            dangling_link
         );
     }
 }

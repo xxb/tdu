@@ -4,10 +4,12 @@ use crate::discovery::{
     FlatEntry, TOP_FILES_LIMIT,
 };
 use crate::scanner::{scan, ScanConfig, ScanProgress};
-use crate::tree::{format_count, format_size, Node, NodeKind, SizeMode, SortOrder, UnitMode};
+use crate::tree::{
+    format_count, format_size, resolve_absolute_path, Node, NodeKind, SizeMode, SortOrder, UnitMode,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -968,7 +970,13 @@ impl App {
                             };
                             (vec![parent_path.join(&*child.name)], false)
                         }
-                        Some(VisibleRow::ParentDir) | None => (vec![parent_path], true),
+                        Some(VisibleRow::ParentDir) | None => {
+                            let is_dir_fallback = match self.current_dir() {
+                                Some(node) => node.is_dir(),
+                                None => true,
+                            };
+                            (vec![parent_path], is_dir_fallback)
+                        }
                         Some(VisibleRow::Flat { .. }) => return,
                     }
                 }
@@ -1010,7 +1018,28 @@ impl App {
     }
 
     fn copy_paths_to_clipboard(&mut self, paths: &[PathBuf], is_current_dir_fallback: bool) {
-        let payload = paths
+        self.copy_paths_to_clipboard_with(paths, is_current_dir_fallback, resolve_absolute_path);
+    }
+
+    fn copy_paths_to_clipboard_with<F>(
+        &mut self,
+        paths: &[PathBuf],
+        is_current_dir_fallback: bool,
+        mut resolve: F,
+    ) where
+        F: FnMut(&Path) -> Result<PathBuf, String>,
+    {
+        let mut resolved = Vec::with_capacity(paths.len());
+        for path in paths {
+            match resolve(path) {
+                Ok(abs) => resolved.push(abs),
+                Err(err) => {
+                    self.set_warning_toast(err);
+                    return;
+                }
+            }
+        }
+        let payload = resolved
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
@@ -1027,15 +1056,15 @@ impl App {
 
         match copy_res {
             Ok(()) => {
-                if paths.len() > 1 {
-                    self.set_toast(format!("Copied {} paths to clipboard", paths.len()));
+                if resolved.len() > 1 {
+                    self.set_toast(format!("Copied {} paths to clipboard", resolved.len()));
                 } else if is_current_dir_fallback {
                     self.set_toast(format!(
                         "Copied directory path: {}",
-                        paths[0].to_string_lossy()
+                        resolved[0].to_string_lossy()
                     ));
                 } else {
-                    self.set_toast(format!("Copied path: {}", paths[0].to_string_lossy()));
+                    self.set_toast(format!("Copied path: {}", resolved[0].to_string_lossy()));
                 }
             }
             Err(err) => {
@@ -1305,9 +1334,14 @@ impl App {
             flag_notes.join(", ")
         };
 
+        let display_path = resolve_absolute_path(&full_path)
+            .unwrap_or_else(|_| full_path.clone())
+            .to_string_lossy()
+            .into_owned();
+
         let mut lines = vec![
             ("Name".to_string(), name),
-            ("Path".to_string(), full_path.to_string_lossy().into_owned()),
+            ("Path".to_string(), display_path),
             ("Type".to_string(), kind_label.to_string()),
         ];
         if let Some(cat) = category {
@@ -1466,7 +1500,7 @@ mod tests {
 
     #[test]
     fn yank_copies_focused_marked_and_info_modal_paths() {
-        let root_path = PathBuf::from("/tmp/root");
+        let root_path = std::env::temp_dir().join("tdu_test_root");
         let folder_path = root_path.join("folder");
         let alpha_path = root_path.join("alpha.bin");
 
@@ -1567,12 +1601,8 @@ mod tests {
             vec![project, top_file],
         );
 
-        let mut app = App::new_browsing(
-            root,
-            PathBuf::from("/tmp/root"),
-            SizeMode::Disk,
-            UnitMode::Binary,
-        );
+        let root_path = std::env::temp_dir().join("tdu_test_root");
+        let mut app = App::new_browsing(root, root_path.clone(), SizeMode::Disk, UnitMode::Binary);
 
         // Toggle Top Files ('f'): largest file should be demo/target/app.bin
         app.handle_key(key(KeyCode::Char('f')), 10);
@@ -1597,7 +1627,7 @@ mod tests {
         assert_eq!(app.flat_entries[0].rel_path, "demo/target/");
 
         // Copy cache path in Cleanable Caches view
-        let expected_cache_path = PathBuf::from("/tmp/root").join("demo").join("target");
+        let expected_cache_path = root_path.join("demo").join("target");
         app.handle_key(key(KeyCode::Char('y')), 10);
         assert_eq!(
             app.last_copied.as_deref(),
@@ -1624,5 +1654,351 @@ mod tests {
         // Esc exits flat view back to Dir view
         app.handle_key(key(KeyCode::Esc), 10);
         assert_eq!(app.view, BrowseView::Dir);
+    }
+
+    #[test]
+    fn yank_resolves_relative_root_to_absolute_paths_across_all_views() {
+        use std::path::{Component, Path};
+
+        let make_tree = || {
+            let cargo_toml = Node::new(
+                OsString::from("Cargo.toml"),
+                500,
+                500,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            let big_artifact = Node::new(
+                OsString::from("app.bin"),
+                9000,
+                9000,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            let target_dir = Node::new(
+                OsString::from("target"),
+                9000,
+                9000,
+                1,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![big_artifact],
+            );
+            let project = Node::new(
+                OsString::from("demo"),
+                9500,
+                9500,
+                3,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![target_dir, cargo_toml],
+            );
+            let top_file = Node::new(
+                OsString::from("notes.txt"),
+                1000,
+                1000,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            Node::new(
+                OsString::from("root"),
+                10500,
+                10500,
+                5,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![project, top_file],
+            )
+        };
+
+        let cwd = resolve_absolute_path(Path::new(".")).expect("resolve cwd");
+        assert!(cwd.is_absolute());
+
+        for relative_root in [PathBuf::from("."), PathBuf::from("./src/..")] {
+            let mut app = App::new_browsing(
+                make_tree(),
+                relative_root.clone(),
+                SizeMode::Disk,
+                UnitMode::Binary,
+            );
+            assert_eq!(app.root_path, relative_root);
+
+            // 1. Focused entry in Dir view ("demo")
+            let expected_demo = cwd.join("demo");
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            let copied = app.last_copied.as_deref().expect("copied focused entry");
+            assert_eq!(copied, expected_demo.to_string_lossy().as_ref());
+            assert!(Path::new(copied).is_absolute());
+            assert!(!Path::new(copied)
+                .components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir)));
+
+            // 2. Multi-selected entries in Dir view ("demo" + "notes.txt")
+            app.handle_key(key(KeyCode::Char(' ')), 10);
+            app.handle_key(key(KeyCode::Char(' ')), 10);
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            let expected_multi = format!(
+                "{}\n{}",
+                expected_demo.to_string_lossy(),
+                cwd.join("notes.txt").to_string_lossy()
+            );
+            assert_eq!(app.last_copied.as_deref(), Some(expected_multi.as_str()));
+
+            // 3. Enter "demo" and yank "../" fallback -> current directory absolute path
+            app.selected.clear();
+            app.handle_key(key(KeyCode::Home), 10);
+            app.handle_key(key(KeyCode::Enter), 10);
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_demo.to_string_lossy().as_ref())
+            );
+
+            // 4. Open Item Details modal ('i') on "Cargo.toml" and copy via 'y'
+            // Rows inside "demo": 0="../", 1="target", 2="Cargo.toml"
+            let expected_cargo = expected_demo.join("Cargo.toml");
+            let expected_raw_cargo = relative_root.join("demo").join("Cargo.toml");
+            app.handle_key(key(KeyCode::Down), 10);
+            app.handle_key(key(KeyCode::Down), 10);
+            app.handle_key(key(KeyCode::Char('i')), 10);
+            match &app.modal {
+                Some(Modal::Info { lines, path }) => {
+                    assert_eq!(path, &expected_raw_cargo);
+                    assert!(lines.iter().any(
+                        |(k, v)| k == "Path" && v == expected_cargo.to_string_lossy().as_ref()
+                    ));
+                }
+                _ => panic!("expected Info modal"),
+            }
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            assert!(app.modal.is_none());
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_cargo.to_string_lossy().as_ref())
+            );
+
+            // 5. Return to root, test Top Files ('f') view
+            app.handle_key(key(KeyCode::Backspace), 10);
+            app.handle_key(key(KeyCode::Char('f')), 10);
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            let expected_top_file = expected_demo.join("target").join("app.bin");
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_top_file.to_string_lossy().as_ref())
+            );
+
+            // 6. Test Cleanable Caches ('C') view
+            app.handle_key(key(KeyCode::Char('C')), 10);
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            let expected_cache = expected_demo.join("target");
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_cache.to_string_lossy().as_ref())
+            );
+        }
+
+        // 7. Single-file root launched via relative path
+        let file_root = Node::new(
+            OsString::from("notes.txt"),
+            1000,
+            1000,
+            0,
+            NodeKind::File,
+            NodeFlags::default(),
+            Vec::new(),
+        );
+        let mut single_file_app = App::new_browsing(
+            file_root,
+            PathBuf::from("./notes.txt"),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        );
+        single_file_app.handle_key(key(KeyCode::Char('y')), 10);
+        let expected_single = cwd.join("notes.txt");
+        assert_eq!(
+            single_file_app.last_copied.as_deref(),
+            Some(expected_single.to_string_lossy().as_ref())
+        );
+        assert!(single_file_app.active_toast().is_some_and(|(msg, kind)| {
+            msg.starts_with("Copied path: ")
+                && msg.contains(expected_single.to_string_lossy().as_ref())
+                && kind == ToastKind::Success
+        }));
+    }
+
+    #[test]
+    fn yank_failure_leaves_clipboard_unchanged_and_warns() {
+        let mut app = App::new_browsing(
+            sample_tree(),
+            PathBuf::from("."),
+            SizeMode::Disk,
+            UnitMode::Binary,
+        );
+        app.last_copied = Some("/existing/clipboard".to_string());
+
+        app.copy_paths_to_clipboard_with(&[PathBuf::from(".")], true, |_| {
+            Err("Cannot resolve absolute path for '.': cwd removed".to_string())
+        });
+
+        assert_eq!(app.last_copied.as_deref(), Some("/existing/clipboard"));
+        assert!(app.active_toast().is_some_and(|(msg, kind)| {
+            kind == ToastKind::Warning && !msg.starts_with("Copied")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_live_cwd_identity_across_rename_and_rejects_removed_cwd() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        if let Some(sandbox_os) = std::env::var_os("TDU_SUBPROC_CWD_TEST") {
+            let sandbox = PathBuf::from(sandbox_os);
+            let orig_dir = sandbox.join("orig");
+            let renamed_dir = sandbox.join("renamed");
+
+            let victim_node = Node::new(
+                OsString::from("victim.bin"),
+                4096,
+                4096,
+                0,
+                NodeKind::File,
+                NodeFlags::default(),
+                Vec::new(),
+            );
+            let root = Node::new(
+                OsString::from("."),
+                4096,
+                4096,
+                1,
+                NodeKind::Dir,
+                NodeFlags::default(),
+                vec![victim_node],
+            );
+            let mut app =
+                App::new_browsing(root, PathBuf::from("."), SizeMode::Disk, UnitMode::Binary);
+
+            let orig_meta = std::fs::metadata("victim.bin").expect("orig victim metadata");
+            let orig_id = (orig_meta.dev(), orig_meta.ino());
+
+            // Rename active cwd and place a replacement directory + decoy file at the old path.
+            std::fs::rename(&orig_dir, &renamed_dir).expect("rename cwd");
+            std::fs::create_dir(&orig_dir).expect("create replacement dir");
+            std::fs::write(orig_dir.join("victim.bin"), b"decoy").expect("write decoy file");
+            let decoy_meta =
+                std::fs::metadata(orig_dir.join("victim.bin")).expect("decoy metadata");
+            let decoy_id = (decoy_meta.dev(), decoy_meta.ino());
+            assert_ne!(orig_id, decoy_id);
+
+            // Non-destructive identity check: candidate delete target still resolves to the
+            // original inode in `renamed`, not the replacement decoy in `orig`.
+            let targets = app.gather_delete_targets();
+            assert_eq!(targets.len(), 1);
+            let candidate_meta =
+                std::fs::metadata(&targets[0].path).expect("candidate target metadata");
+            let candidate_id = (candidate_meta.dev(), candidate_meta.ino());
+            assert_eq!(candidate_id, orig_id);
+            assert_ne!(candidate_id, decoy_id);
+
+            // Clipboard yank resolves against the live renamed cwd.
+            app.handle_key(key(KeyCode::Char('y')), 10);
+            let expected_live = std::fs::canonicalize(&renamed_dir)
+                .expect("canonicalize renamed")
+                .join("victim.bin");
+            assert_eq!(
+                app.last_copied.as_deref(),
+                Some(expected_live.to_string_lossy().as_ref())
+            );
+
+            // Verify real removed-cwd error handling without touching prior clipboard state.
+            let ephemeral = sandbox.join("ephemeral");
+            std::fs::create_dir(&ephemeral).expect("create ephemeral dir");
+            std::env::set_current_dir(&ephemeral).expect("enter ephemeral dir");
+            std::fs::remove_dir(&ephemeral).expect("remove ephemeral dir");
+
+            if std::env::current_dir().is_err() {
+                app.last_copied = Some("unchanged_sentinel".to_string());
+                app.handle_key(key(KeyCode::Char('y')), 10);
+                assert_eq!(app.last_copied.as_deref(), Some("unchanged_sentinel"));
+                assert!(app.active_toast().is_some_and(|(msg, kind)| {
+                    kind == ToastKind::Warning && !msg.starts_with("Copied")
+                }));
+
+                let empty_root = Node::new(
+                    OsString::from("."),
+                    0,
+                    0,
+                    0,
+                    NodeKind::Dir,
+                    NodeFlags::default(),
+                    Vec::new(),
+                );
+                let mut empty_app = App::new_browsing(
+                    empty_root,
+                    PathBuf::from("."),
+                    SizeMode::Disk,
+                    UnitMode::Binary,
+                );
+                empty_app.last_copied = Some("unchanged_sentinel".to_string());
+                empty_app.handle_key(key(KeyCode::Char('y')), 10);
+                assert_eq!(empty_app.last_copied.as_deref(), Some("unchanged_sentinel"));
+                assert!(empty_app.active_toast().is_some_and(|(msg, kind)| {
+                    kind == ToastKind::Warning && !msg.starts_with("Copied")
+                }));
+            }
+            return;
+        }
+
+        struct TempDirGuard {
+            path: PathBuf,
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sandbox = std::env::temp_dir().join(format!(
+            "tdu_cwd_rename_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let orig_dir = sandbox.join("orig");
+        std::fs::create_dir_all(&orig_dir).expect("create sandbox");
+        let _guard = TempDirGuard {
+            path: sandbox.clone(),
+        };
+        std::fs::write(orig_dir.join("victim.bin"), b"original").expect("write original file");
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = Command::new(exe)
+            .current_dir(&orig_dir)
+            .env("TDU_SUBPROC_CWD_TEST", &sandbox)
+            .args([
+                "--exact",
+                "app::tests::preserves_live_cwd_identity_across_rename_and_rejects_removed_cwd",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn isolated cwd test subprocess");
+
+        assert!(
+            output.status.success(),
+            "subprocess cwd test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
